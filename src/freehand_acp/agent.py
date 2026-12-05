@@ -92,6 +92,7 @@ class FreehandAgent:
         self.initialized = False
         self.closed: set[str] = set()                  # closed in this connection: load or resume to use again
         self.models: list[str] | None = None
+        self.models_loaded = False
         self._models_started = False
         self._tasks: set[asyncio.Future[Any]] = set()
 
@@ -140,7 +141,7 @@ class FreehandAgent:
         self.store.save(record)
         state = self._activate(record)
         state.mcp_servers = len(mcp_servers or [])
-        self._load_models()
+        await self._load_models()
         return NewSessionResponse(session_id=record.id, config_options=self._config_options(record))
 
     async def load_session(self, cwd: str, session_id: str, mcp_servers: list[Any] | None = None,
@@ -154,7 +155,7 @@ class FreehandAgent:
             for update in freehand.replay(d, record.first_prompt, terminal=self.terminal_output):
                 await self._send(record.id, update)
             await self._send_usage(record)
-        self._load_models()
+        await self._load_models()
         return LoadSessionResponse(config_options=self._config_options(record))
 
     async def resume_session(self, session_id: str, cwd: str, mcp_servers: list[Any] | None = None,
@@ -163,7 +164,7 @@ class FreehandAgent:
         record = self._find(session_id, cwd)
         state = self._activate(record)
         state.mcp_servers = len(mcp_servers or [])
-        self._load_models()
+        await self._load_models()
         return ResumeSessionResponse(config_options=self._config_options(record))
 
     async def list_sessions(self, cwd: str | None = None, cursor: str | None = None,
@@ -399,6 +400,8 @@ class FreehandAgent:
         cfg = freehand.defaults()
         default_model = str(cfg.get("model") or "Freehand's default")
         models = list(self.models or [])
+        if default_model != "Freehand's default" and default_model not in models:
+            models.insert(0, default_model)
         if record.model and record.model not in models:
             models.insert(0, record.model)
         default_effort = str(cfg.get("reasoning_effort") or "Freehand's default")
@@ -415,23 +418,29 @@ class FreehandAgent:
                          *[SessionConfigSelectOption(value=e, name=e) for e in freehand.EFFORTS]]),
         ]
 
-    def _load_models(self) -> None:
-        """`freehand models` once per connection, in a daemon thread (it asks the service, which takes a moment, and
-        must not hold up the adapter's exit); sessions get the list when it arrives."""
-        if self.models is not None or self._models_started:
+    async def _load_models(self) -> None:
+        """Load `freehand models` before the session response so clients that only render config_options on
+        session/new|load|resume see the full list. Refresh in the background when the first call failed or returned
+        nothing; those clients get the list through config_option_update."""
+        if self.models_loaded or self._models_started:
             return
         self._models_started = True
+        names = await asyncio.to_thread(fetch_models)
+        self._models_arrived(names, push=False)
+        self.models_loaded = bool(names)
+        if names:
+            return
         loop = asyncio.get_running_loop()
 
         def work() -> None:
-            names = fetch_models()
+            retry = fetch_models()
             with contextlib.suppress(RuntimeError):           # the connection closed meanwhile
-                loop.call_soon_threadsafe(self._models_arrived, names)
+                loop.call_soon_threadsafe(self._models_arrived, retry, True)
         threading.Thread(target=work, name="freehand-models", daemon=True).start()
 
-    def _models_arrived(self, names: list[str]) -> None:
+    def _models_arrived(self, names: list[str], push: bool = True) -> None:
         self.models = names
-        if names:
+        if push and names:
             self._background(self._push_options())
 
     async def _push_options(self) -> None:

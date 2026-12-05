@@ -93,6 +93,8 @@ def test_model_and_effort_options(env, conn) -> None:
 
     async def go():
         s = await agent.new_session(cwd=str(env["work"]))
+        initial_models = next(o for o in s.config_options if o.id == "model").options
+        assert [o.value for o in initial_models] == ["default", "fake-model-a", "fake-model-b"]
         ids = [o.id for o in s.config_options]
         resp = await agent.set_config_option(config_id="model", session_id=s.session_id, value="fake-model-b")
         await agent.set_config_option(config_id="effort", session_id=s.session_id, value="low")
