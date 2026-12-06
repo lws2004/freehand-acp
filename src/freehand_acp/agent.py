@@ -52,7 +52,7 @@ from acp.schema import (
     UsageUpdate,
 )
 
-from freehand_acp import __version__, events, freehand
+from freehand_acp import __version__, daemon, events, freehand
 from freehand_acp.events import Translator, text
 from freehand_acp.paths import to_local_path
 from freehand_acp.prompt import build_prompt
@@ -73,8 +73,10 @@ _MODEL_NAME = re.compile(r"^[A-Za-z0-9][\w.:/@+-]*$")
 @dataclass
 class SessionState:
     record: SessionRecord
-    run: FreehandRun | None = None
+    run: FreehandRun | daemon.DaemonRun | None = None
+    daemon_client: daemon.DaemonClient | None = None
     cancel_requested: bool = False
+    steering: list[str] = field(default_factory=list)
     told: set[str] = field(default_factory=set)        # one-time notes already shown in this connection
     mcp_servers: int = 0
     last_usage: tuple[Any, ...] | None = None
@@ -127,11 +129,36 @@ class FreehandAgent:
                                                          resume=SessionResumeCapabilities(),
                                                          close=SessionCloseCapabilities())),
             auth_methods=auth,
-            agent_info=Implementation(name="freehand-acp", title="Freehand", version=__version__))
+            agent_info=Implementation(name="freehand-acp", title="Freehand", version=__version__),
+            field_meta={"steering": {"supported": True}})
 
     async def authenticate(self, method_id: str, **kwargs: Any) -> AuthenticateResponse:
         # Freehand reads its own credentials on every run; there is nothing to hand over here.
         return AuthenticateResponse()
+
+    async def ext_method(self, name: str, payload: dict[str, Any]) -> Any:
+        """`_session/steering`: interrupt the current turn and run this message next."""
+        if name not in ("session/steering", "openidea/steer"):
+            raise RequestError.method_not_found(f"_{name}")
+        self._require_init()
+        session_id = str(payload.get("sessionId") or payload.get("session_id") or "")
+        state = self._state(session_id)
+        run = state.run
+        if run is None or not getattr(run, "running", True):
+            return {"outcome": "promptRequired", "reason": "no active turn"}
+        blocks = payload.get("prompt")
+        if blocks is None:
+            blocks = []
+        elif isinstance(blocks, dict):
+            blocks = blocks.get("prompt")
+        if not isinstance(blocks, list) or any(not hasattr(b, "get") and not hasattr(b, "type") for b in blocks):
+            raise RequestError.invalid_params({"message": "prompt must be a list of content blocks"})
+        message = build_prompt(blocks, home() / "attachments" / state.record.id)
+        if not message:
+            return {"outcome": "promptRequired", "reason": "empty message"}
+        state.steering.append(message)
+        self._background(run.cancel())
+        return {"outcome": "injected"}
 
     # ---- sessions ------------------------------------------------------------------------------------------------ #
     async def new_session(self, cwd: str, mcp_servers: list[Any] | None = None, **kwargs: Any) -> NewSessionResponse:
@@ -228,74 +255,101 @@ class FreehandAgent:
         self._require_init()
         state = self._state(session_id)
         record = state.record
-        if state.run is not None and state.run.running:
+        if state.run is not None and getattr(state.run, "running", True):
             raise RequestError.invalid_request({"message": "a prompt is already running in this session"})
         message = build_prompt(prompt, home() / "attachments" / record.id)
         if not message:
             return PromptResponse(stop_reason="end_turn")
-        resumed = bool(record.freehand_id and freehand.session_dir(record.freehand_id))
-        if not resumed:
-            record.freehand_id = None
-            record.first_prompt = message
-            record.title = record.title or title_from(message)
-        argv = [*freehand.command(), "-p", "-", "--json"]
-        if resumed:
-            argv += ["--resume", str(record.freehand_id)]
-        if record.model:
-            argv += ["--model", record.model]
-        if record.effort:
-            argv += ["--effort", record.effort]
-        run = FreehandRun(argv, record.cwd, message, env=dict(os.environ))
-        state.run, state.cancel_requested = run, False
-        translator = Translator(uuid.uuid4().hex[:8], compaction=self.compaction, terminal=self.terminal_output)
-        try:
-            await run.start()
-        except FileNotFoundError:
-            state.run = None
-            raise RequestError(-32603, "Freehand is not installed or not on PATH. Install it "
-                                       "(https://github.com/microsoft/FreeHand) or set FREEHAND_ACP_FREEHAND.")
-        except OSError as exc:
-            state.run = None
-            raise RequestError(-32603, f"Could not start Freehand: {exc}") from None
-        if not resumed and record.title:
-            await self._send(record.id, SessionInfoUpdate(title=record.title))
-        if state.mcp_servers and "mcp" not in state.told:
-            state.told.add("mcp")
-            await self._note(record.id, "MCP servers from the editor are not passed to Freehand",
-                             "Add them to Freehand itself with `freehand mcp add`.")
-        if state.cancel_requested:                    # cancelled while it was starting
-            await run.cancel()
-        try:
-            async for event in run.events():
-                for update in translator.translate(event):
-                    await self._send(record.id, update)
-                kind = event.get("type")
-                if kind == "session" and event.get("id"):
-                    record.freehand_id = str(event["id"])
+        pending = [message]
+        state.steering.clear()
+        while pending:
+            turn_message = "\n\n".join(pending)
+            pending = []
+            if daemon.daemon_mode():
+                resumed = bool(record.freehand_id)
+                if not resumed:
+                    record.first_prompt = turn_message
+                    record.title = record.title or title_from(turn_message)
+                if state.daemon_client is None:
+                    state.daemon_client = daemon.DaemonClient(record.cwd)
+                client = state.daemon_client
+                if not resumed:
+                    record.freehand_id = await asyncio.to_thread(client.create_session, record.cwd)
                     self.store.save(record)
-                elif kind in ("model_call", "tool_end", "context_edit", "compaction"):
-                    await self._send_usage(record)
-                for note in translator.notes:
-                    await self._note(record.id, "freehand-acp", note)
-                translator.notes.clear()
-            rc = await run.wait()
-        except asyncio.CancelledError:
-            # The request was abandoned (the client went away): stop Freehand the way a person would, so the
-            # session is left consistent and no run outlives the adapter.
-            await asyncio.shield(run.cancel())
-            raise
-        finally:
-            state.run = None
-        for update in translator.close_open("failed"):
-            await self._send(record.id, update)
-        await self._send_usage(record)
-        self.store.save(record)
-        if UNTRUSTED in run.stderr_text(40) and "trust" not in state.told:
-            state.told.add("trust")
-            await self._note(record.id, "Project instructions not loaded",
-                             "This folder is not trusted by Freehand, so its AGENTS.md and project skills are left "
-                             "out. Run `freehand` in the folder once and trust it.")
-        return await self._finish(record, run, translator, rc)
+                await asyncio.to_thread(client.configure, record.freehand_id, record.model, record.effort)
+                run = daemon.DaemonRun(client, str(record.freehand_id), turn_message)
+            else:
+                resumed = bool(record.freehand_id and freehand.session_dir(record.freehand_id))
+                if not resumed:
+                    record.freehand_id = None
+                    record.first_prompt = turn_message
+                    record.title = record.title or title_from(turn_message)
+                argv = [*freehand.command(), "-p", "-", "--json"]
+                if resumed:
+                    argv += ["--resume", str(record.freehand_id)]
+                if record.model:
+                    argv += ["--model", record.model]
+                if record.effort:
+                    argv += ["--effort", record.effort]
+                run = FreehandRun(argv, record.cwd, turn_message, env=dict(os.environ))
+            state.run, state.cancel_requested = run, False
+            translator = Translator(uuid.uuid4().hex[:8], compaction=self.compaction, terminal=self.terminal_output)
+            try:
+                await run.start()
+            except FileNotFoundError:
+                state.run = None
+                raise RequestError(-32603, "Freehand is not installed or not on PATH. Install it "
+                                           "(https://github.com/microsoft/FreeHand) or set FREEHAND_ACP_FREEHAND.")
+            except OSError as exc:
+                state.run = None
+                raise RequestError(-32603, f"Could not start Freehand: {exc}") from None
+            if not resumed and record.title:
+                await self._send(record.id, SessionInfoUpdate(title=record.title))
+            if state.mcp_servers and "mcp" not in state.told:
+                state.told.add("mcp")
+                await self._note(record.id, "MCP servers from the editor are not passed to Freehand",
+                                 "Add them to Freehand itself with `freehand mcp add`.")
+            if state.cancel_requested:                    # cancelled while it was starting
+                await run.cancel()
+            try:
+                async for raw_event in run.events():
+                    event = daemon.normalize(raw_event) if isinstance(run, daemon.DaemonRun) else raw_event
+                    if event is None:
+                        continue
+                    for update in translator.translate(event):
+                        await self._send(record.id, update)
+                    kind = event.get("type")
+                    if kind == "session" and event.get("id"):
+                        record.freehand_id = str(event["id"])
+                        self.store.save(record)
+                    elif kind in ("model_call", "tool_end", "context_edit", "compaction", "result"):
+                        await self._send_usage(record)
+                    for note in translator.notes:
+                        await self._note(record.id, "freehand-acp", note)
+                    translator.notes.clear()
+                rc = await run.wait()
+            except asyncio.CancelledError:
+                # The request was abandoned (the client went away): stop Freehand the way a person would, so the
+                # session is left consistent and no run outlives the adapter.
+                await asyncio.shield(run.cancel())
+                raise
+            finally:
+                state.run = None
+            for update in translator.close_open("failed"):
+                await self._send(record.id, update)
+            await self._send_usage(record)
+            self.store.save(record)
+            if UNTRUSTED in run.stderr_text(40) and "trust" not in state.told:
+                state.told.add("trust")
+                await self._note(record.id, "Project instructions not loaded",
+                                 "This folder is not trusted by Freehand, so its AGENTS.md and project skills are left "
+                                 "out. Run `freehand` in the folder once and trust it.")
+            if state.steering:
+                pending = list(state.steering)
+                state.steering.clear()
+                continue
+            return await self._finish(record, run, translator, rc)
+        return PromptResponse(stop_reason="end_turn")
 
     async def _finish(self, record: SessionRecord, run: FreehandRun, translator: Translator,
                       rc: int) -> PromptResponse:
@@ -322,6 +376,7 @@ class FreehandAgent:
         if state is None:
             return
         state.cancel_requested = True
+        state.steering.clear()                          # explicit Stop wins over pending Send Now
         if state.run is not None:
             await state.run.cancel()
 

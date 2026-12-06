@@ -32,12 +32,17 @@ def test_over_stdio(env) -> None:
             session = await conn.new_session(cwd=str(env["work"]), mcp_servers=[])
             resp = await conn.prompt(session_id=session.session_id,
                                      prompt=[TextContentBlock(type="text", text="Say hello")])
+            steering = await conn.ext_method("session/steering",
+                                             {"sessionId": session.session_id,
+                                              "prompt": [{"type": "text", "text": "Take this"}]})
             listed = await conn.list_sessions(cwd=str(env["work"]))
             await asyncio.sleep(0.2)
-        return init, session, resp, listed, client
+        return init, session, resp, steering, listed, client
 
-    init, session, resp, listed, client = asyncio.run(go())
+    init, session, resp, steering, listed, client = asyncio.run(go())
     assert init.agent_info.name == "freehand-acp"
+    assert init.field_meta == {"steering": {"supported": True}}
+    assert steering == {"outcome": "promptRequired", "reason": "no active turn"}
     assert resp.stop_reason == "end_turn"
     kinds = [u.session_update for u in client.updates]
     assert "agent_message_chunk" in kinds and "tool_call" in kinds and "tool_call_update" in kinds

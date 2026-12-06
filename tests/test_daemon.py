@@ -1,0 +1,75 @@
+"""Offline tests for the experimental daemon transport bridge."""
+from __future__ import annotations
+
+import asyncio
+import json
+import threading
+
+from freehand_acp.daemon import DaemonClient, DaemonRun, normalize, trust_mode
+
+
+def test_normalize_controller_events() -> None:
+    assert normalize({"type": "text", "delta": "hi"}) == {"type": "text", "delta": "hi"}
+    assert normalize({"type": "reasoning", "delta": "thinking"}) == {"type": "reasoning", "delta": "thinking"}
+    started = normalize({"type": "tool_start", "name": "bash", "args": {"command": "echo hi"}})
+    assert started == {"type": "tool_start", "name": "bash", "args": {"command": "echo hi"}}
+    ended = normalize({"type": "tool_end", "name": "bash", "output": "hi", "ok": True, "status": 0})
+    assert ended is not None and ended["result"] == "hi\n[exit 0, 0.0s]"
+    failed = normalize({"type": "tool_end", "name": "bash", "output": "boom", "ok": False, "status": 1})
+    assert failed is not None and failed["result"].endswith("[exit 1, 0.0s]")
+    result = normalize({"type": "turn_end", "status": "done", "summary": "ok"})
+    assert result == {"type": "result", "status": "done", "summary": "ok"}
+    assert normalize({"type": "hello", "state": {}}) is None
+
+
+def test_daemon_run_reads_sse_and_finishes_on_turn_end(monkeypatch) -> None:
+    events = [
+        {"type": "text", "delta": "Hello"},
+        {"type": "turn_end", "status": "done", "summary": "Hello"},
+    ]
+    raw = "".join(
+        f"id: {i}\ndata: {json.dumps(e)}\n\n" for i, e in enumerate(events, 1)
+    )
+    second = iter(line.encode("utf-8") for line in raw.splitlines(keepends=True))
+    sent: list[str] = []
+
+    class Resp:
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            return next(second)
+
+        def close(self) -> None:
+            pass
+
+    def fake_events(self, sid):
+        assert sid == "sid-1"
+        ready = threading.Event()
+        ready.set()
+        return Resp()
+
+    monkeypatch.setattr(DaemonClient, "events", fake_events)
+    monkeypatch.setattr(DaemonClient, "send", lambda self, sid, text: sent.append(text))
+
+    async def go():
+        run = DaemonRun(DaemonClient("/tmp"), "sid-1", "Say hello")
+        await run.start()
+        return [event async for event in run.events()], await run.wait(), sent
+
+    got, rc, sent = asyncio.run(go())
+    assert rc == 0
+    assert sent == ["Say hello"]
+    assert [e["type"] for e in got] == ["text", "turn_end"]
+
+
+def test_trust_mode_defaults_to_session_untrusted(monkeypatch) -> None:
+    monkeypatch.delenv("FREEHAND_ACP_DAEMON_TRUST_MODE", raising=False)
+    monkeypatch.delenv("FREEHAND_ACP_DAEMON_TRUST", raising=False)
+    assert trust_mode() == "session-untrusted"
+    monkeypatch.setenv("FREEHAND_ACP_DAEMON_TRUST_MODE", "trust")
+    assert trust_mode() == "trust"
+    monkeypatch.setenv("FREEHAND_ACP_DAEMON_TRUST_MODE", "ask")
+    assert trust_mode() == "ask"
+    monkeypatch.setenv("FREEHAND_ACP_DAEMON_TRUST_MODE", "1")
+    assert trust_mode() == "trust"

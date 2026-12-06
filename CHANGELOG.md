@@ -9,6 +9,8 @@ First version.
   a terminal view for clients that render the `_meta.terminal_*` extension (Zed) and its exit status; context and cost as `usage_update`; the model's own context edits as
   `compaction_update` (or a short thread entry for clients without it).
 - Cancellation through SIGINT, so Freehand closes the turn as if the person had interrupted it.
+- Send Now / steering (`_session/steering`): the steered message interrupts the active turn, then runs immediately as
+  the next turn.
 - Model and reasoning-effort pickers (`session/set_config_option`), filled from `freehand models`.
 - `session/list`, `session/load` (history replayed from Freehand's journal), `session/resume`, `session/close`,
   including sessions started in Freehand itself in the same folder.

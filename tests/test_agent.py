@@ -52,6 +52,7 @@ def test_initialize_advertises_capabilities(env, conn) -> None:
     assert resp.protocol_version == 1 and caps.load_session
     assert caps.prompt_capabilities.image and caps.prompt_capabilities.embedded_context
     assert caps.session_capabilities.list is not None and caps.session_capabilities.resume is not None
+    assert resp.field_meta == {"steering": {"supported": True}}
     assert resp.auth_methods[0].type == "terminal" and resp.auth_methods[0].args == ["--login"]
     resp = run(agent.initialize(protocol_version=1, client_capabilities=None))
     assert resp.auth_methods[0].id == "freehand-login" and not hasattr(resp.auth_methods[0], "args")
@@ -110,6 +111,86 @@ def test_model_and_effort_options(env, conn) -> None:
     argv = prompts(env)[0]["argv"]
     assert argv[argv.index("--model") + 1] == "fake-model-b" and argv[argv.index("--effort") + 1] == "low"
     assert any(c["argv"] == ["models"] for c in calls(env))
+
+
+def test_steering_without_active_turn_requires_prompt(env, conn) -> None:
+    agent = make(env, conn)
+
+    async def go():
+        s = await agent.new_session(cwd=str(env["work"]))
+        return await agent.ext_method("session/steering",
+                                      {"sessionId": s.session_id, "prompt": text("Take this")})
+
+    assert run(go())["outcome"] == "promptRequired"
+
+
+@pytest.mark.parametrize("bad_prompt", [True, False, 1, [True], {"prompt": True}])
+def test_steering_rejects_non_content_prompts(env, conn, bad_prompt) -> None:
+    agent = make(env, conn)
+
+    async def go():
+        s = await agent.new_session(cwd=str(env["work"]))
+        task = asyncio.create_task(agent.prompt(session_id=s.session_id, prompt=text("SLOW please")))
+        for _ in range(100):
+            await asyncio.sleep(0.05)
+            if "tool_call" in conn.kinds():
+                break
+        try:
+            return await agent.ext_method("session/steering",
+                                          {"sessionId": s.session_id, "prompt": bad_prompt})
+        finally:
+            await agent.cancel(session_id=s.session_id)
+            await task
+
+    with pytest.raises(RequestError) as exc:
+        run(go())
+    assert exc.value.code == -32602
+
+
+def test_steering_accepts_prompt_in_wrapped_params(env, conn) -> None:
+    agent = make(env, conn)
+
+    async def go():
+        s = await agent.new_session(cwd=str(env["work"]))
+        task = asyncio.create_task(agent.prompt(session_id=s.session_id, prompt=text("SLOW please")))
+        for _ in range(100):
+            await asyncio.sleep(0.05)
+            if "tool_call" in conn.kinds():
+                break
+        outcome = await agent.ext_method("session/steering",
+                                         {"sessionId": s.session_id,
+                                          "prompt": {"prompt": text("Then this")}})
+        resp = await task
+        return outcome, resp
+
+    outcome, resp = run(go())
+    assert outcome == {"outcome": "injected"}
+    assert resp.stop_reason == "end_turn"
+    assert prompts(env)[1]["task"] == "Then this"
+
+
+def test_steering_runs_the_message_after_interrupting(env, conn) -> None:
+    agent = make(env, conn)
+
+    async def go():
+        s = await agent.new_session(cwd=str(env["work"]))
+        task = asyncio.create_task(agent.prompt(session_id=s.session_id, prompt=text("SLOW please")))
+        for _ in range(100):
+            await asyncio.sleep(0.05)
+            if "tool_call" in conn.kinds():
+                break
+        outcome = await agent.ext_method("session/steering",
+                                         {"sessionId": s.session_id, "prompt": text("Then this")})
+        resp = await task
+        return outcome, resp
+
+    outcome, resp = run(go())
+    assert outcome == {"outcome": "injected"}
+    assert resp.stop_reason == "end_turn"
+    p = prompts(env)
+    assert p[0]["task"] == "SLOW please" and p[1]["task"] == "Then this"
+    assert "--resume" in p[1]["argv"]
+    assert conn.message_text().endswith("Hello. Done.")
 
 
 def test_cancel_interrupts_the_run(env, conn) -> None:

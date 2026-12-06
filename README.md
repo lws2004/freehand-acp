@@ -20,6 +20,7 @@ moments the model edits its own context. Freehand itself is not changed or impor
 | Context used, window size and cost | the session's meter (`usage_update`) |
 | "The model edited its own context (~48.2K → ~12.0K tokens, 12 → 5 items)" | `context_edit`, as `compaction_update` when the editor supports it, else a short entry in the thread |
 | Stop | SIGINT to Freehand, which interrupts the turn as a person would and keeps the session consistent |
+| Send Now / steering | interrupts the current turn and runs the message immediately as the next turn (`_session/steering`) |
 | Model and reasoning effort pickers | `--model` / `--effort` for the next runs (`Default` leaves Freehand's own choice) |
 | Session history and reload | sessions you started here, and Freehand sessions started in the same folder from the terminal or web UI |
 | Mentions (`@file`), pasted files, images | `@path` in the message, files in `<file>` blocks, images saved to a file the message names |
@@ -98,10 +99,24 @@ Any client that can start an ACP agent over standard input and output can run `f
 | `FREEHAND_HOME` | `~/.freehand` | Freehand's own home, read for session history and usage |
 | `FREEHAND_ACP_LOG` | `WARNING` | log level of the adapter's messages on standard error |
 
+## Experimental daemon mode
+
+Set `FREEHAND_ACP_MODE=daemon` to bridge ACP to `freehand web --background` instead of starting
+`freehand -p --json` for every prompt. The background server keeps Freehand's Controller alive and
+streams its events over local SSE; the adapter translates those events into the same ACP updates.
+
+This mode is experimental. It uses the local Freehand service, so it follows the desktop/web session
+path more closely and avoids the per-prompt process start. The default `headless` mode is unchanged.
+
+If Freehand asks whether a folder is trusted, daemon mode defaults to `FREEHAND_ACP_DAEMON_TRUST_MODE=session-untrusted`:
+it records the folder as untrusted and continues without project-local instructions/skills/extensions. Set
+`FREEHAND_ACP_DAEMON_TRUST_MODE=trust` to trust it persistently, or `ask` to fail with the original prompt.
+
 ## Limitations
 
 - **One Freehand process per prompt.** Each prompt starts `freehand -p`; resuming a session takes a moment before
-  the first token.
+  the first token. Steering therefore interrupts the current turn and starts the steered message as the next
+  `--resume` run, rather than sending a second message to the same process.
 - **Command output arrives when the command ends**, not line by line: the headless events carry the output in
   `tool_end`.
 - **MCP servers configured in the editor are not passed to Freehand.** Freehand only uses servers the person adds
@@ -129,6 +144,8 @@ editor ──ACP (stdio)──▶ freehand-acp ──▶ freehand -p - --json [-
   `max_turn_requests`, `context_full` → `max_tokens`, `stopped_refusal` → `refusal`).
 - `session/cancel` sends SIGINT (then SIGTERM and SIGKILL if needed); Freehand exits with 130 and the turn ends as
   `cancelled`.
+- `_session/steering` (advertised as `_meta.steering.supported`) interrupts the active turn and runs the steered
+  message immediately as the next turn; with no active turn it answers `promptRequired`.
 - `session/load` replays the user messages, replies, reasoning, commands and context edits from Freehand's journal.
 - The adapter reads Freehand's session files only for display (usage, history); a missing or changed file means less
   detail, never a failed prompt.
