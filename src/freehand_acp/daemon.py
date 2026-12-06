@@ -112,8 +112,11 @@ class DaemonClient:
             if value:
                 self.request("POST", f"/api/sessions/{sid}/config", {"key": key, "value": value})
 
-    def send(self, sid: str, text: str) -> None:
-        self.request("POST", f"/api/sessions/{sid}/message", {"text": text, "mode": "queue"})
+    def send(self, sid: str, text: str, images: list[dict[str, str]] | None = None) -> None:
+        data: dict[str, Any] = {"text": text, "mode": "queue"}
+        if images:
+            data["images"] = images
+        self.request("POST", f"/api/sessions/{sid}/message", data)
 
     def interrupt(self, sid: str) -> None:
         with __import__("contextlib").suppress(Exception):
@@ -126,8 +129,10 @@ class DaemonClient:
 class DaemonRun:
     """One prompt delivered to a resident Freehand Controller, read back as normalized JSON events."""
 
-    def __init__(self, client: DaemonClient, sid: str, message: str) -> None:
+    def __init__(self, client: DaemonClient, sid: str, message: str,
+                 images: list[dict[str, str]] | None = None) -> None:
         self.client, self.sid, self.message = client, sid, message
+        self.images = images or []
         self.queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
         self.loop: asyncio.AbstractEventLoop | None = None
         self.pump: threading.Thread | None = None
@@ -144,7 +149,7 @@ class DaemonRun:
         if not await asyncio.to_thread(ready.wait, 10):
             self.stop.set()
             raise DaemonError("Freehand's event stream did not open")
-        await asyncio.to_thread(self.client.send, self.sid, self.message)
+        await asyncio.to_thread(self.client.send, self.sid, self.message, self.images)
 
     def _read(self, ready: threading.Event) -> None:
         resp = None
@@ -227,7 +232,8 @@ def normalize(event: dict[str, Any]) -> dict[str, Any] | None:
 
 
 def daemon_mode() -> bool:
-    return os.environ.get("FREEHAND_ACP_MODE", "headless").strip().lower() in ("daemon", "web", "background")
+    """Daemon is the default; `FREEHAND_ACP_MODE=headless` opts back into one process per prompt."""
+    return os.environ.get("FREEHAND_ACP_MODE", "daemon").strip().lower() in ("daemon", "web", "background")
 
 
 def trust_mode() -> str:

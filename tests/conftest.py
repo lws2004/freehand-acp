@@ -37,6 +37,7 @@ def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Path]:
     monkeypatch.setenv("FREEHAND_HOME", str(fh_home))
     monkeypatch.setenv("FREEHAND_ACP_HOME", str(acp_home))
     monkeypatch.setenv("FAKE_FH_LOG", str(log))
+    monkeypatch.setenv("FREEHAND_ACP_MODE", "headless")
     monkeypatch.setenv("FREEHAND_ACP_FREEHAND", f"{shlex.quote(sys.executable)} {shlex.quote(str(FAKE))}")
     return {"fh_home": fh_home, "acp_home": acp_home, "log": log, "work": work}
 

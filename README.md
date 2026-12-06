@@ -6,10 +6,11 @@ Use [Freehand](https://github.com/microsoft/FreeHand) from editors that speak th
 > **Unofficial.** This is an independent adapter, not part of Freehand and not affiliated with Microsoft. It was
 > written for [microsoft/FreeHand#67](https://github.com/microsoft/FreeHand/issues/67).
 
-The editor starts `freehand-acp` and talks ACP to it. For each prompt the adapter runs Freehand's own headless mode,
-`freehand -p - --json` (with `--resume` after the first prompt), and turns the events Freehand prints into what the
-editor shows: the streamed reply, the model's reasoning, each command with its output, the context meter, and the
-moments the model edits its own context. Freehand itself is not changed or imported.
+The editor starts `freehand-acp` and talks ACP to it. By default the adapter bridges ACP to Freehand's local Web
+service (`freehand web --background`), which keeps a resident session and streams events over local SSE. Set
+`FREEHAND_ACP_MODE=headless` to run `freehand -p - --json` for each prompt instead. In either mode the adapter turns
+Freehand's events into what the editor shows: the streamed reply, the model's reasoning, each command with its output,
+the context meter, and the moments the model edits its own context. Freehand itself is not changed or imported.
 
 ## What you get
 
@@ -23,7 +24,7 @@ moments the model edits its own context. Freehand itself is not changed or impor
 | Send Now / steering | interrupts the current turn and runs the message immediately as the next turn (`_session/steering`) |
 | Model and reasoning effort pickers | `--model` / `--effort` for the next runs (`Default` leaves Freehand's own choice) |
 | Session history and reload | sessions you started here, and Freehand sessions started in the same folder from the terminal or web UI |
-| Mentions (`@file`), pasted files, images | `@path` in the message, files in `<file>` blocks, images saved to a file the message names |
+| Mentions (`@file`), pasted files, images | `@path` in the message, files in `<file>` blocks, images saved to a file the message names (sent as native attachments in daemon mode) |
 
 In keeping with Freehand's design, nothing the model sees is added by the adapter, it never asks for permission
 (Freehand has no approval step), and Freehand runs its own commands rather than the editor's terminal.
@@ -98,15 +99,17 @@ Any client that can start an ACP agent over standard input and output can run `f
 | `FREEHAND_ACP_HOME` | `~/.freehand-acp` | where the adapter keeps its session records and attachments |
 | `FREEHAND_HOME` | `~/.freehand` | Freehand's own home, read for session history and usage |
 | `FREEHAND_ACP_LOG` | `WARNING` | log level of the adapter's messages on standard error |
+| `FREEHAND_ACP_MODE` | `daemon` | transport: `daemon`/`web`/`background` for resident Web service, `headless` for one process per prompt |
 
-## Experimental daemon mode
+## Daemon mode (default)
 
-Set `FREEHAND_ACP_MODE=daemon` to bridge ACP to `freehand web --background` instead of starting
-`freehand -p --json` for every prompt. The background server keeps Freehand's Controller alive and
-streams its events over local SSE; the adapter translates those events into the same ACP updates.
+By default the adapter bridges ACP to `freehand web --background` instead of starting `freehand -p --json` for every
+prompt. The background server keeps Freehand's Controller alive and streams its events over local SSE; the adapter
+translates those events into the same ACP updates. Images are sent through the Web API as native attachments on the
+first message of a session; later resumed or steered turns do not resend them.
 
-This mode is experimental. It uses the local Freehand service, so it follows the desktop/web session
-path more closely and avoids the per-prompt process start. The default `headless` mode is unchanged.
+`FREEHAND_ACP_MODE=headless` opts back into the original one-process-per-prompt transport. `daemon`, `web`, and
+`background` explicitly select daemon mode.
 
 If Freehand asks whether a folder is trusted, daemon mode defaults to `FREEHAND_ACP_DAEMON_TRUST_MODE=session-untrusted`:
 it records the folder as untrusted and continues without project-local instructions/skills/extensions. Set

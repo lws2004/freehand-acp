@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Make the resident Web/daemon transport the default; set `FREEHAND_ACP_MODE=headless` to opt into one process per prompt.
+- Send ACP image blocks as native Web API attachments in daemon mode; headless mode keeps path-based image delivery.
+
 ## 0.1.0 (unreleased)
 
 First version.

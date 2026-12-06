@@ -37,10 +37,16 @@ def _save(attach_dir: Path, data: bytes, suffix: str) -> Path:
     return path
 
 
-def build_prompt(blocks: list[Any], attach_dir: Path) -> str:
-    """The message for Freehand. Text and mentions keep their order; files and images follow the text."""
+def build_prompt(blocks: list[Any], attach_dir: Path) -> tuple[str, list[dict[str, str]]]:
+    """The message for Freehand and daemon-ready image payloads.
+
+    Text and mentions keep their order; files and images follow the text. Headless
+    runs still get image paths in the prompt; daemon runs pass the same images as
+    native Web API attachments.
+    """
     inline: list[tuple[bool, str]] = []
     attached: list[str] = []
+    images: list[dict[str, str]] = []
     for block in blocks:
         kind = _get(block, "type")
         if kind == "text":
@@ -64,10 +70,12 @@ def build_prompt(blocks: list[Any], attach_dir: Path) -> str:
                     attached.append(f"[A file the person attached could not be read: {path}]")
         elif kind == "image":
             mime = str(_get(block, "mime_type", "") or _get(block, "mimeType", "") or "")
+            data = str(_get(block, "data", "") or "")
             try:
-                saved = _save(attach_dir, base64.b64decode(_get(block, "data", "") or "", validate=True),
-                              _EXT.get(mime.lower(), ".png"))
+                raw = base64.b64decode(data, validate=True)
+                saved = _save(attach_dir, raw, _EXT.get(mime.lower(), ".png"))
                 attached.append(f"[Image attached by the person: {saved}]")
+                images.append({"name": saved.name, "data": data})
             except (binascii.Error, ValueError, OSError):
                 attached.append("[An image the person attached could not be read]")
         elif kind == "audio":
@@ -75,7 +83,7 @@ def build_prompt(blocks: list[Any], attach_dir: Path) -> str:
     text = _join(inline)
     if attached:
         text = (text + "\n\n" if text else "") + "\n\n".join(attached)
-    return text.strip()
+    return text.strip(), images
 
 
 def _join(parts: list[tuple[bool, str]]) -> str:

@@ -5,7 +5,7 @@ import asyncio
 import json
 import threading
 
-from freehand_acp.daemon import DaemonClient, DaemonRun, normalize, trust_mode
+from freehand_acp.daemon import DaemonClient, DaemonRun, daemon_mode, normalize, trust_mode
 
 
 def test_normalize_controller_events() -> None:
@@ -50,7 +50,7 @@ def test_daemon_run_reads_sse_and_finishes_on_turn_end(monkeypatch) -> None:
         return Resp()
 
     monkeypatch.setattr(DaemonClient, "events", fake_events)
-    monkeypatch.setattr(DaemonClient, "send", lambda self, sid, text: sent.append(text))
+    monkeypatch.setattr(DaemonClient, "send", lambda self, sid, text, images: sent.append((text, images)))
 
     async def go():
         run = DaemonRun(DaemonClient("/tmp"), "sid-1", "Say hello")
@@ -59,8 +59,17 @@ def test_daemon_run_reads_sse_and_finishes_on_turn_end(monkeypatch) -> None:
 
     got, rc, sent = asyncio.run(go())
     assert rc == 0
-    assert sent == ["Say hello"]
+    assert sent == [("Say hello", [])]
     assert [e["type"] for e in got] == ["text", "turn_end"]
+
+
+def test_daemon_mode_defaults_on_and_headless_can_opt_out(monkeypatch) -> None:
+    monkeypatch.delenv("FREEHAND_ACP_MODE", raising=False)
+    assert daemon_mode() is True
+    monkeypatch.setenv("FREEHAND_ACP_MODE", "headless")
+    assert daemon_mode() is False
+    monkeypatch.setenv("FREEHAND_ACP_MODE", "daemon")
+    assert daemon_mode() is True
 
 
 def test_trust_mode_defaults_to_session_untrusted(monkeypatch) -> None:

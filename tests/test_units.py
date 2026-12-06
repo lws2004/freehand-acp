@@ -43,23 +43,31 @@ def test_prompt_text_mentions_and_files(tmp_path: Path) -> None:
         {"type": "text", "text": "and fix it."},
         {"type": "resource", "resource": {"uri": "file:///home/me/app/notes.md", "text": "a ``` fence"}},
     ]
-    out = build_prompt(blocks, tmp_path)
+    out, images = build_prompt(blocks, tmp_path)
+    assert images == []
     assert out.startswith("Explain @/home/me/app/main.py and fix it.")
     assert '<file path="/home/me/app/notes.md">\n````\na ``` fence\n````\n</file>' in out
 
 
 def test_prompt_image_is_saved(tmp_path: Path) -> None:
     data = base64.b64encode(b"\x89PNG fake").decode()
-    out = build_prompt([{"type": "text", "text": "What is this?"},
-                        {"type": "image", "data": data, "mime_type": "image/png"}], tmp_path / "att")
+    out, images = build_prompt([{"type": "text", "text": "What is this?"},
+                                {"type": "image", "data": data, "mime_type": "image/png"}], tmp_path / "att")
     saved = tmp_path / "att" / "attachment-1.png"
     assert saved.read_bytes() == b"\x89PNG fake"
     assert f"[Image attached by the person: {saved}]" in out
+    assert images == [{"name": "attachment-1.png", "data": data}]
 
 
 def test_prompt_bad_image(tmp_path: Path) -> None:
-    out = build_prompt([{"type": "image", "data": "%%%", "mime_type": "image/png"}], tmp_path)
-    assert "could not be read" in out
+    out, images = build_prompt([{"type": "image", "data": "%%%", "mime_type": "image/png"}], tmp_path)
+    assert "could not be read" in out and images == []
+
+
+def test_prompt_image_payload_keeps_original_base64(tmp_path: Path) -> None:
+    data = base64.b64encode(bytes(range(256))).decode()
+    _out, images = build_prompt([{"type": "image", "data": data, "mimeType": "image/jpeg"}], tmp_path / "att")
+    assert images == [{"name": "attachment-1.jpg", "data": data}]
 
 
 # ---- events ------------------------------------------------------------------------------------------------------ #

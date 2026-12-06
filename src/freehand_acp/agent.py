@@ -153,7 +153,7 @@ class FreehandAgent:
             blocks = blocks.get("prompt")
         if not isinstance(blocks, list) or any(not hasattr(b, "get") and not hasattr(b, "type") for b in blocks):
             raise RequestError.invalid_params({"message": "prompt must be a list of content blocks"})
-        message = build_prompt(blocks, home() / "attachments" / state.record.id)
+        message, _ = build_prompt(blocks, home() / "attachments" / state.record.id)
         if not message:
             return {"outcome": "promptRequired", "reason": "empty message"}
         state.steering.append(message)
@@ -257,8 +257,8 @@ class FreehandAgent:
         record = state.record
         if state.run is not None and getattr(state.run, "running", True):
             raise RequestError.invalid_request({"message": "a prompt is already running in this session"})
-        message = build_prompt(prompt, home() / "attachments" / record.id)
-        if not message:
+        message, images = build_prompt(prompt, home() / "attachments" / record.id)
+        if not message and not images:
             return PromptResponse(stop_reason="end_turn")
         pending = [message]
         state.steering.clear()
@@ -277,7 +277,10 @@ class FreehandAgent:
                     record.freehand_id = await asyncio.to_thread(client.create_session, record.cwd)
                     self.store.save(record)
                 await asyncio.to_thread(client.configure, record.freehand_id, record.model, record.effort)
-                run = daemon.DaemonRun(client, str(record.freehand_id), turn_message)
+                # Freehand's Web API attaches images to this one message. Do not
+                # resend them with later resumed/steered turns.
+                run = daemon.DaemonRun(client, str(record.freehand_id), turn_message,
+                                       [] if resumed else images)
             else:
                 resumed = bool(record.freehand_id and freehand.session_dir(record.freehand_id))
                 if not resumed:
