@@ -77,6 +77,7 @@ class SessionState:
     daemon_client: daemon.DaemonClient | None = None
     cancel_requested: bool = False
     steering: list[str] = field(default_factory=list)
+    prompt_queue: list[tuple[list[Any], asyncio.Future[Any], bool]] = field(default_factory=list)
     told: set[str] = field(default_factory=set)        # one-time notes already shown in this connection
     mcp_servers: int = 0
     last_usage: tuple[Any, ...] | None = None
@@ -137,7 +138,7 @@ class FreehandAgent:
         return AuthenticateResponse()
 
     async def ext_method(self, name: str, payload: dict[str, Any]) -> Any:
-        """`_session/steering`: interrupt the current turn and run this message next."""
+        """`_session/steering`: queue by default; `interrupt: true` stops the active turn first."""
         if name not in ("session/steering", "openidea/steer"):
             raise RequestError.method_not_found(f"_{name}")
         self._require_init()
@@ -156,9 +157,14 @@ class FreehandAgent:
         message, _ = build_prompt(blocks, home() / "attachments" / state.record.id)
         if not message:
             return {"outcome": "promptRequired", "reason": "empty message"}
-        state.steering.append(message)
-        self._background(run.cancel())
-        return {"outcome": "injected"}
+        # Both modes queue the follow-up so the active tool call keeps its result.
+        # `interrupt: true` additionally stops the current turn first (Stop+Send Now).
+        interrupt = bool(payload.get("interrupt", False))
+        state.prompt_queue.append((blocks, asyncio.get_running_loop().create_future(), True))
+        if interrupt:
+            self._background(run.cancel())
+            return {"outcome": "injected"}
+        return {"outcome": "queued"}
 
     # ---- sessions ------------------------------------------------------------------------------------------------ #
     async def new_session(self, cwd: str, mcp_servers: list[Any] | None = None, **kwargs: Any) -> NewSessionResponse:
@@ -256,12 +262,19 @@ class FreehandAgent:
         state = self._state(session_id)
         record = state.record
         if state.run is not None and getattr(state.run, "running", True):
-            raise RequestError.invalid_request({"message": "a prompt is already running in this session"})
+            # Match pi-acp: a prompt sent during a turn waits for that turn to finish
+            # instead of interrupting the active tool call. Only the coroutine that owns
+            # the turn loop executes queued messages; nested calls must not start a
+            # second loop or they would wait on themselves.
+            waiter = asyncio.get_running_loop().create_future()
+            state.prompt_queue.append((prompt, waiter, False))
+            return await waiter
         message, images = build_prompt(prompt, home() / "attachments" / record.id)
         if not message and not images:
             return PromptResponse(stop_reason="end_turn")
         pending = [message]
         state.steering.clear()
+        owner = state.run is None
         while pending:
             turn_message = "\n\n".join(pending)
             pending = []
@@ -347,12 +360,89 @@ class FreehandAgent:
                 await self._note(record.id, "Project instructions not loaded",
                                  "This folder is not trusted by Freehand, so its AGENTS.md and project skills are left "
                                  "out. Run `freehand` in the folder once and trust it.")
-            if state.steering:
-                pending = list(state.steering)
-                state.steering.clear()
+            # All follow-ups (ordinary prompts and steering) use one queue. The owner
+            # drains it in this loop so the next turn starts only after this one ends.
+            if owner and state.prompt_queue:
+                queued_prompt, waiter, _keep = state.prompt_queue.pop(0)
+                if waiter.done():
+                    # Cancel already answered this waiter (ordinary prompt); do not run it.
+                    continue
+                try:
+                    queued_response = await self._execute_prompt_turn(
+                        session_id, record, queued_prompt, first_images=[])
+                except Exception as exc:
+                    if not waiter.done():
+                        waiter.set_exception(exc)
+                else:
+                    if not waiter.done():
+                        waiter.set_result(queued_response)
                 continue
             return await self._finish(record, run, translator, rc)
         return PromptResponse(stop_reason="end_turn")
+
+    async def _execute_prompt_turn(self, session_id: str, record: SessionRecord,
+                                   prompt: list[Any], first_images: list[Any]) -> PromptResponse:
+        """Run one queued prompt without re-entering prompt()'s queue gate."""
+        message, images = build_prompt(prompt, home() / "attachments" / record.id)
+        if not message and not images:
+            return PromptResponse(stop_reason="end_turn")
+        # The caller already drained the queue entry; mirror prompt()'s per-turn body.
+        state = self._state(session_id)
+        state.steering.clear()
+        if daemon.daemon_mode():
+            resumed = bool(record.freehand_id)
+            if not resumed:
+                record.first_prompt = message
+                record.title = record.title or title_from(message)
+            if state.daemon_client is None:
+                state.daemon_client = daemon.DaemonClient(record.cwd)
+            client = state.daemon_client
+            if not resumed:
+                record.freehand_id = await asyncio.to_thread(client.create_session, record.cwd)
+                self.store.save(record)
+            await asyncio.to_thread(client.configure, record.freehand_id, record.model, record.effort)
+            run = daemon.DaemonRun(client, str(record.freehand_id), message,
+                                   [] if resumed else first_images)
+        else:
+            resumed = bool(record.freehand_id and freehand.session_dir(record.freehand_id))
+            if not resumed:
+                record.freehand_id = None
+                record.first_prompt = message
+                record.title = record.title or title_from(message)
+            argv = [*freehand.command(), "-p", "-", "--json"]
+            if resumed:
+                argv += ["--resume", str(record.freehand_id)]
+            if record.model:
+                argv += ["--model", record.model]
+            if record.effort:
+                argv += ["--effort", record.effort]
+            run = FreehandRun(argv, record.cwd, message, env=dict(os.environ))
+        state.run, state.cancel_requested = run, False
+        translator = Translator(uuid.uuid4().hex[:8], compaction=self.compaction, terminal=self.terminal_output)
+        await run.start()
+        if not resumed and record.title:
+            await self._send(record.id, SessionInfoUpdate(title=record.title))
+        try:
+            async for raw_event in run.events():
+                event = daemon.normalize(raw_event) if isinstance(run, daemon.DaemonRun) else raw_event
+                if event is None:
+                    continue
+                for update in translator.translate(event):
+                    await self._send(record.id, update)
+                kind = event.get("type")
+                if kind == "session" and event.get("id"):
+                    record.freehand_id = str(event["id"])
+                    self.store.save(record)
+                elif kind in ("model_call", "tool_end", "context_edit", "compaction", "result"):
+                    await self._send_usage(record)
+            rc = await run.wait()
+        finally:
+            state.run = None
+        for update in translator.close_open("failed"):
+            await self._send(record.id, update)
+        await self._send_usage(record)
+        self.store.save(record)
+        return await self._finish(record, run, translator, rc)
 
     async def _finish(self, record: SessionRecord, run: FreehandRun, translator: Translator,
                       rc: int) -> PromptResponse:
@@ -380,6 +470,10 @@ class FreehandAgent:
             return
         state.cancel_requested = True
         state.steering.clear()                          # explicit Stop wins over pending Send Now
+        for _queued, waiter, keep in state.prompt_queue:
+            if not keep and not waiter.done():
+                waiter.set_result(PromptResponse(stop_reason="cancelled"))
+        state.prompt_queue = [item for item in state.prompt_queue if item[2]]
         if state.run is not None:
             await state.run.cancel()
 

@@ -105,6 +105,9 @@ class DaemonClient:
         sid = str(data.get("id") or "")
         if not sid:
             raise DaemonError("Freehand service created no session")
+        # Keep ACP sessions out of the desktop sidebar, while leaving them searchable.
+        with __import__("contextlib").suppress(Exception):
+            self.request("POST", f"/api/sessions/{sid}/flag", {"name": "archived", "on": True})
         return sid
 
     def configure(self, sid: str, model: str | None, effort: str | None) -> None:
@@ -204,6 +207,9 @@ class DaemonRun:
         if resp is not None:
             with __import__("contextlib").suppress(Exception):
                 resp.close()
+        # A client can block inside the SSE response iterator; closing it may not wake the reader.
+        # End the consumer independently so the prompt returns as soon as Stop is pressed.
+        self.queue.put_nowait(None)
 
     def stderr_text(self, lines: int = 12) -> str:
         return "\n".join(self.errors[-lines:])

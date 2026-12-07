@@ -3,7 +3,13 @@
 ## Unreleased
 
 - Make the resident Web/daemon transport the default; set `FREEHAND_ACP_MODE=headless` to opt into one process per prompt.
+- Archive daemon-created sessions in Freehand's Web/UI list so they stay searchable without filling the sidebar.
 - Send ACP image blocks as native Web API attachments in daemon mode; headless mode keeps path-based image delivery.
+- Fix stop/steering in daemon mode: cancellation now ends the event stream immediately instead of waiting on a
+  blocked SSE reader.
+- Prompt and steering both queue while a turn is running, like pi-acp; explicit `session/cancel` clears ordinary
+  queued prompts. Steering outcomes: `{"outcome":"queued"}` by default, `{"outcome":"injected"}` with
+  `interrupt: true` (OpenIDEA Stop+Send Now, not Freehand's mid-turn `steer` which needs a live WebSocket channel).
 
 ## 0.1.0 (unreleased)
 
