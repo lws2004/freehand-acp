@@ -5,7 +5,10 @@ import asyncio
 import json
 import threading
 
-from freehand_acp.daemon import DaemonClient, DaemonRun, daemon_mode, normalize, trust_mode
+from pathlib import Path
+
+from freehand_acp.daemon import (DaemonClient, DaemonRun, DaemonError, daemon_mode, normalize,
+                                 trust_mode)
 
 
 def test_normalize_controller_events() -> None:
@@ -20,6 +23,33 @@ def test_normalize_controller_events() -> None:
     result = normalize({"type": "turn_end", "status": "done", "summary": "ok"})
     assert result == {"type": "result", "status": "done", "summary": "ok"}
     assert normalize({"type": "hello", "state": {}}) is None
+
+
+def test_create_session_archives_it(monkeypatch) -> None:
+    calls = []
+
+    def fake_request(self, method, path, data=None, *, stream=False):
+        calls.append((method, path, data))
+        if path == "/api/sessions":
+            return {"id": "sid-1"}
+        return {"state": {"archived": True}}
+
+    monkeypatch.setattr(DaemonClient, "request", fake_request)
+    assert DaemonClient("/tmp").create_session("/tmp") == "sid-1"
+    assert calls == [
+        ("POST", "/api/sessions", {"cwd": str(Path("/tmp").resolve())}),
+        ("POST", "/api/sessions/sid-1/flag", {"name": "archived", "on": True}),
+    ]
+
+
+def test_create_session_survives_archive_failure(monkeypatch) -> None:
+    def fake_request(self, method, path, data=None, *, stream=False):
+        if path == "/api/sessions":
+            return {"id": "sid-1"}
+        raise DaemonError("archive failed")
+
+    monkeypatch.setattr(DaemonClient, "request", fake_request)
+    assert DaemonClient("/tmp").create_session("/tmp") == "sid-1"
 
 
 def test_daemon_run_reads_sse_and_finishes_on_turn_end(monkeypatch) -> None:
@@ -61,6 +91,42 @@ def test_daemon_run_reads_sse_and_finishes_on_turn_end(monkeypatch) -> None:
     assert rc == 0
     assert sent == [("Say hello", [])]
     assert [e["type"] for e in got] == ["text", "turn_end"]
+
+
+def test_daemon_run_cancel_ends_events_without_waiting_for_reader(monkeypatch) -> None:
+    closed = threading.Event()
+    interrupted: list[str] = []
+
+    class Resp:
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            closed.wait(2)
+            return b"data: " + json.dumps({"type": "text", "delta": "late"}).encode() + b"\n\n"
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(DaemonClient, "events", lambda self, sid: Resp())
+    monkeypatch.setattr(DaemonClient, "send", lambda self, sid, text, images: None)
+    monkeypatch.setattr(DaemonClient, "interrupt", lambda self, sid: interrupted.append(sid))
+
+    async def go():
+        run = DaemonRun(DaemonClient("/tmp"), "sid-1", "Say hello")
+        await run.start()
+        events = asyncio.create_task(collect(run))
+        await asyncio.sleep(0.05)
+        await run.cancel()
+        return await asyncio.wait_for(events, 2)
+
+    got = asyncio.run(go())
+    assert got == []
+    assert interrupted == ["sid-1"]
+
+
+async def collect(run: DaemonRun) -> list[dict]:
+    return [event async for event in run.events()]
 
 
 def test_daemon_mode_defaults_on_and_headless_can_opt_out(monkeypatch) -> None:
