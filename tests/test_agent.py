@@ -164,12 +164,12 @@ def test_steering_accepts_prompt_in_wrapped_params(env, conn) -> None:
         return outcome, resp
 
     outcome, resp = run(go())
-    assert outcome == {"outcome": "injected"}
+    assert outcome == {"outcome": "queued"}
     assert resp.stop_reason == "end_turn"
     assert prompts(env)[1]["task"] == "Then this"
 
 
-def test_steering_runs_the_message_after_interrupting(env, conn) -> None:
+def test_steering_queues_the_message_without_interrupting(env, conn) -> None:
     agent = make(env, conn)
 
     async def go():
@@ -185,12 +185,59 @@ def test_steering_runs_the_message_after_interrupting(env, conn) -> None:
         return outcome, resp
 
     outcome, resp = run(go())
+    assert outcome == {"outcome": "queued"}
+    assert resp.stop_reason == "end_turn"
+    p = prompts(env)
+    assert p[0]["task"] == "SLOW please" and p[1]["task"] == "Then this"
+    assert "--resume" in p[1]["argv"]
+    assert conn.message_text().endswith("Hello. Done.")
+
+
+
+def test_steering_can_interrupt_explicitly(env, conn) -> None:
+    agent = make(env, conn)
+
+    async def go():
+        s = await agent.new_session(cwd=str(env["work"]))
+        task = asyncio.create_task(agent.prompt(session_id=s.session_id, prompt=text("SLOW please")))
+        for _ in range(100):
+            await asyncio.sleep(0.05)
+            if "tool_call" in conn.kinds():
+                break
+        outcome = await agent.ext_method("session/steering",
+                                         {"sessionId": s.session_id, "prompt": text("Then this"), "interrupt": True})
+        resp = await task
+        return outcome, resp
+
+    outcome, resp = run(go())
     assert outcome == {"outcome": "injected"}
     assert resp.stop_reason == "end_turn"
     p = prompts(env)
     assert p[0]["task"] == "SLOW please" and p[1]["task"] == "Then this"
     assert "--resume" in p[1]["argv"]
     assert conn.message_text().endswith("Hello. Done.")
+
+def test_prompt_queues_while_a_turn_is_running(env, conn) -> None:
+    agent = make(env, conn)
+
+    async def go():
+        s = await agent.new_session(cwd=str(env["work"]))
+        first = asyncio.create_task(agent.prompt(session_id=s.session_id, prompt=text("First")))
+        for _ in range(100):
+            await asyncio.sleep(0.01)
+            if "tool_call" in conn.kinds():
+                break
+        second = asyncio.create_task(agent.prompt(session_id=s.session_id, prompt=text("Queued next")))
+        r1, r2 = await first, await second
+        return r1, r2
+
+    r1, r2 = run(go())
+    assert r1.stop_reason == "end_turn" and r2.stop_reason == "end_turn"
+    p = prompts(env)
+    assert p[0]["task"] == "First" and p[1]["task"] == "Queued next"
+    assert "--resume" in p[1]["argv"]
+    assert conn.message_text().endswith("Hello. Done.Hello. Done.")
+
 
 
 def test_cancel_interrupts_the_run(env, conn) -> None:
