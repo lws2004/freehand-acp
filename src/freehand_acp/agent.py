@@ -17,6 +17,7 @@ import os
 import re
 import subprocess
 import threading
+import time
 import uuid
 from dataclasses import dataclass, field
 from typing import Any
@@ -66,8 +67,27 @@ STOP = {"done": "end_turn", "replied": "end_turn", "idle": "end_turn", "stopped_
         "context_full": "max_tokens", "stopped_refusal": "refusal", "interrupted": "cancelled"}
 SOFT_STOPS = ("stopped_max_cost", "stopped_usage_limit")       # the turn ends; the person is told why
 UNTRUSTED = "This folder is not trusted"
+MODELS_TTL_S = 300.0          # how long a loaded model list is reused before a background refresh
+SESSIONS_PAGE = 50            # sessions per page; clients ask again with next_cursor
+SESSIONS_CACHE_S = 5.0        # how long a scan of Freehand's own sessions is reused
 _AUTH_WORDS = re.compile(r"log ?in|sign(ed)? in|api key|credential|unauthori[sz]ed|401", re.IGNORECASE)
 _MODEL_NAME = re.compile(r"^[A-Za-z0-9][\w.:/@+-]*$")
+
+
+def _prompt_blocks(value: Any) -> list[Any]:
+    """Normalize an ACP prompt to content blocks; reject scalars with -32602.
+
+    Some clients wrap the list as ``{"prompt": [...]}`` or send a scalar. Passing
+    those straight to ``build_prompt`` turns into an internal error instead of a
+    usable invalid-params response.
+    """
+    if value is None:
+        return []
+    if isinstance(value, dict):
+        value = value.get("prompt")
+    if not isinstance(value, list) or any(not hasattr(b, "get") and not hasattr(b, "type") for b in value):
+        raise RequestError.invalid_params({"message": "prompt must be a list of content blocks"})
+    return value
 
 
 @dataclass
@@ -76,7 +96,6 @@ class SessionState:
     run: FreehandRun | daemon.DaemonRun | None = None
     daemon_client: daemon.DaemonClient | None = None
     cancel_requested: bool = False
-    steering: list[str] = field(default_factory=list)
     prompt_queue: list[tuple[list[Any], asyncio.Future[Any], bool]] = field(default_factory=list)
     told: set[str] = field(default_factory=set)        # one-time notes already shown in this connection
     mcp_servers: int = 0
@@ -97,6 +116,9 @@ class FreehandAgent:
         self.models: list[str] | None = None
         self.models_loaded = False
         self._models_started = False
+        self._models_at = 0.0
+        self._refresh_started = False
+        self._external_cache: dict[str, tuple[float, list[dict[str, Any]]]] = {}
         self._tasks: set[asyncio.Future[Any]] = set()
 
     def on_connect(self, conn: Any) -> None:
@@ -147,13 +169,7 @@ class FreehandAgent:
         run = state.run
         if run is None or not getattr(run, "running", True):
             return {"outcome": "promptRequired", "reason": "no active turn"}
-        blocks = payload.get("prompt")
-        if blocks is None:
-            blocks = []
-        elif isinstance(blocks, dict):
-            blocks = blocks.get("prompt")
-        if not isinstance(blocks, list) or any(not hasattr(b, "get") and not hasattr(b, "type") for b in blocks):
-            raise RequestError.invalid_params({"message": "prompt must be a list of content blocks"})
+        blocks = _prompt_blocks(payload.get("prompt"))
         message, _ = build_prompt(blocks, home() / "attachments" / state.record.id)
         if not message:
             return {"outcome": "promptRequired", "reason": "empty message"}
@@ -203,8 +219,7 @@ class FreehandAgent:
     async def list_sessions(self, cwd: str | None = None, cursor: str | None = None,
                             **kwargs: Any) -> ListSessionsResponse:
         self._require_init()
-        if cursor:                                  # this agent returns everything at once and issues no cursors
-            raise RequestError.invalid_params({"message": "unknown cursor", "cursor": cursor})
+        start = self._cursor(cursor)
         local = os.path.normpath(to_local_path(cwd)) if cwd else None
         entries: dict[str, SessionInfo] = {}
         stamps: dict[str, float] = {}
@@ -218,7 +233,7 @@ class FreehandAgent:
                                         updated_at=freehand.iso(stamps[r.id]))
         if local is not None:                       # sessions started in Freehand itself, in this folder
             known = {r.freehand_id for r in records}
-            for s in freehand.sessions_in(local):
+            for s in self._external_sessions(local):
                 if s["id"] in known or s["id"] in entries:
                     continue
                 d = freehand.session_dir(s["id"])
@@ -227,7 +242,29 @@ class FreehandAgent:
                 entries[s["id"]] = SessionInfo(session_id=s["id"], cwd=cwd or local, title=title or None,
                                                updated_at=freehand.iso(s["updated"]))
         ordered = sorted(entries, key=lambda k: stamps.get(k, 0), reverse=True)
-        return ListSessionsResponse(sessions=[entries[k] for k in ordered])
+        page = ordered[start:start + SESSIONS_PAGE]
+        more = start + SESSIONS_PAGE < len(ordered)
+        return ListSessionsResponse(sessions=[entries[k] for k in page],
+                                    next_cursor=str(start + SESSIONS_PAGE) if more else None)
+
+    @staticmethod
+    def _cursor(cursor: str | None) -> int:
+        """The offset a client's opaque cursor names; anything else is rejected rather than guessed."""
+        if not cursor:
+            return 0
+        if not cursor.isdigit():
+            raise RequestError.invalid_params({"message": "unknown cursor", "cursor": cursor})
+        return int(cursor)
+
+    def _external_sessions(self, local: str) -> list[dict[str, Any]]:
+        """Freehand's own sessions in *local*, rescanned at most once every SESSIONS_CACHE_S (each costs file reads)."""
+        now = time.monotonic()
+        cached = self._external_cache.get(local)
+        if cached is not None and now - cached[0] < SESSIONS_CACHE_S:
+            return cached[1]
+        found = freehand.sessions_in(local)
+        self._external_cache[local] = (now, found)
+        return found
 
     async def close_session(self, session_id: str, **kwargs: Any) -> CloseSessionResponse:
         self._require_init()
@@ -247,8 +284,12 @@ class FreehandAgent:
             if choice is not None and not _MODEL_NAME.match(choice):
                 raise RequestError.invalid_params({"message": f"not a model name: {choice!r}"})
             record.model = choice
+            cfg = freehand.defaults()
+            offered = freehand.efforts(cfg, record.model or cfg.get("model"))
+            record.effort = freehand.fit_effort(record.effort, offered)
         elif config_id == "effort":
-            if choice is not None and choice not in freehand.EFFORTS:
+            cfg = freehand.defaults()
+            if choice is not None and choice not in freehand.efforts(cfg, record.model or cfg.get("model")):
                 raise RequestError.invalid_params({"message": f"unknown effort: {choice!r}"})
             record.effort = choice
         else:
@@ -259,6 +300,7 @@ class FreehandAgent:
     # ---- prompt turn --------------------------------------------------------------------------------------------- #
     async def prompt(self, session_id: str, prompt: list[Any], **kwargs: Any) -> PromptResponse:
         self._require_init()
+        prompt = _prompt_blocks(prompt)
         state = self._state(session_id)
         record = state.record
         if state.run is not None and getattr(state.run, "running", True):
@@ -272,123 +314,116 @@ class FreehandAgent:
         message, images = build_prompt(prompt, home() / "attachments" / record.id)
         if not message and not images:
             return PromptResponse(stop_reason="end_turn")
-        pending = [message]
-        state.steering.clear()
         owner = state.run is None
-        while pending:
-            turn_message = "\n\n".join(pending)
-            pending = []
-            if daemon.daemon_mode():
-                resumed = bool(record.freehand_id)
-                if not resumed:
-                    record.first_prompt = turn_message
-                    record.title = record.title or title_from(turn_message)
-                if state.daemon_client is None:
-                    state.daemon_client = daemon.DaemonClient(record.cwd)
-                client = state.daemon_client
-                if not resumed:
-                    record.freehand_id = await asyncio.to_thread(client.create_session, record.cwd)
-                    self.store.save(record)
-                await asyncio.to_thread(client.configure, record.freehand_id, record.model, record.effort)
-                # Freehand's Web API attaches images to this one message. Do not
-                # resend them with later resumed/steered turns.
-                run = daemon.DaemonRun(client, str(record.freehand_id), turn_message,
-                                       [] if resumed else images)
-            else:
-                resumed = bool(record.freehand_id and freehand.session_dir(record.freehand_id))
-                if not resumed:
-                    record.freehand_id = None
-                    record.first_prompt = turn_message
-                    record.title = record.title or title_from(turn_message)
-                argv = [*freehand.command(), "-p", "-", "--json"]
-                if resumed:
-                    argv += ["--resume", str(record.freehand_id)]
-                if record.model:
-                    argv += ["--model", record.model]
-                if record.effort:
-                    argv += ["--effort", record.effort]
-                run = FreehandRun(argv, record.cwd, turn_message, env=dict(os.environ))
-            state.run, state.cancel_requested = run, False
-            translator = Translator(uuid.uuid4().hex[:8], compaction=self.compaction, terminal=self.terminal_output)
-            try:
-                await run.start()
-            except FileNotFoundError:
-                state.run = None
-                raise RequestError(-32603, "Freehand is not installed or not on PATH. Install it "
-                                           "(https://github.com/microsoft/FreeHand) or set FREEHAND_ACP_FREEHAND.")
-            except OSError as exc:
-                state.run = None
-                raise RequestError(-32603, f"Could not start Freehand: {exc}") from None
-            if not resumed and record.title:
-                await self._send(record.id, SessionInfoUpdate(title=record.title))
-            if state.mcp_servers and "mcp" not in state.told:
-                state.told.add("mcp")
-                await self._note(record.id, "MCP servers from the editor are not passed to Freehand",
-                                 "Add them to Freehand itself with `freehand mcp add`.")
-            if state.cancel_requested:                    # cancelled while it was starting
-                await run.cancel()
-            try:
-                async for raw_event in run.events():
-                    event = daemon.normalize(raw_event) if isinstance(run, daemon.DaemonRun) else raw_event
-                    if event is None:
-                        continue
-                    for update in translator.translate(event):
-                        await self._send(record.id, update)
-                    kind = event.get("type")
-                    if kind == "session" and event.get("id"):
-                        record.freehand_id = str(event["id"])
-                        self.store.save(record)
-                    elif kind in ("model_call", "tool_end", "context_edit", "compaction", "result"):
-                        await self._send_usage(record)
-                    for note in translator.notes:
-                        await self._note(record.id, "freehand-acp", note)
-                    translator.notes.clear()
-                rc = await run.wait()
-            except asyncio.CancelledError:
-                # The request was abandoned (the client went away): stop Freehand the way a person would, so the
-                # session is left consistent and no run outlives the adapter.
-                await asyncio.shield(run.cancel())
-                raise
-            finally:
-                state.run = None
-            for update in translator.close_open("failed"):
-                await self._send(record.id, update)
-            await self._send_usage(record)
-            self.store.save(record)
-            if UNTRUSTED in run.stderr_text(40) and "trust" not in state.told:
-                state.told.add("trust")
-                await self._note(record.id, "Project instructions not loaded",
-                                 "This folder is not trusted by Freehand, so its AGENTS.md and project skills are left "
-                                 "out. Run `freehand` in the folder once and trust it.")
-            # All follow-ups (ordinary prompts and steering) use one queue. The owner
-            # drains it in this loop so the next turn starts only after this one ends.
-            if owner and state.prompt_queue:
-                queued_prompt, waiter, _keep = state.prompt_queue.pop(0)
-                if waiter.done():
-                    # Cancel already answered this waiter (ordinary prompt); do not run it.
-                    continue
-                try:
-                    queued_response = await self._execute_prompt_turn(
-                        session_id, record, queued_prompt, first_images=[])
-                except Exception as exc:
-                    if not waiter.done():
-                        waiter.set_exception(exc)
-                else:
-                    if not waiter.done():
-                        waiter.set_result(queued_response)
-                continue
-            return await self._finish(record, run, translator, rc)
-        return PromptResponse(stop_reason="end_turn")
+        try:
+            response = await self._run_turn(record, message, images)
+        except BaseException as exc:
+            self._answer_queue(state, exc)          # queued prompts must not wait forever
+            raise
+        if not owner:
+            return response
+        if state.prompt_queue and response.stop_reason == "cancelled":
+            # Steering's Send Now stopped this turn; that is not the caller's own cancellation.
+            response = PromptResponse(stop_reason="end_turn")
+        return await self._drain(state, response)
 
-    async def _execute_prompt_turn(self, session_id: str, record: SessionRecord,
-                                   prompt: list[Any], first_images: list[Any]) -> PromptResponse:
-        """Run one queued prompt without re-entering prompt()'s queue gate."""
-        message, images = build_prompt(prompt, home() / "attachments" / record.id)
-        if not message and not images:
-            return PromptResponse(stop_reason="end_turn")
-        # The caller already drained the queue entry; mirror prompt()'s per-turn body.
-        state = self._state(session_id)
-        state.steering.clear()
+    async def _drain(self, state: SessionState, own: PromptResponse) -> PromptResponse:
+        """Run the prompts queued behind a turn; each is answered by its own waiter, this turn by *own*."""
+        while state.prompt_queue:
+            blocks, waiter, _keep = state.prompt_queue.pop(0)
+            if waiter.done():                       # cancel already answered it
+                continue
+            message, _ = build_prompt(blocks, home() / "attachments" / state.record.id)
+            if not message:
+                waiter.set_result(PromptResponse(stop_reason="end_turn"))
+                continue
+            try:
+                response = await self._run_turn(state.record, message, [])
+            except BaseException as exc:
+                self._answer(waiter, exc)
+                if not isinstance(exc, Exception):
+                    raise
+            else:
+                if not waiter.done():
+                    waiter.set_result(response)
+        return own
+
+    def _answer_queue(self, state: SessionState, exc: BaseException) -> None:
+        queued, state.prompt_queue = state.prompt_queue, []
+        for _blocks, waiter, _keep in queued:
+            self._answer(waiter, exc)
+
+    @staticmethod
+    def _answer(waiter: asyncio.Future[Any], exc: BaseException) -> None:
+        if waiter.done():
+            return
+        if isinstance(exc, Exception):
+            waiter.set_exception(exc)
+        else:
+            waiter.cancel()
+
+    async def _run_turn(self, record: SessionRecord, message: str,
+                        images: list[dict[str, str]]) -> PromptResponse:
+        """One turn on the Freehand session: start the run, stream it, and settle its outcome."""
+        state = self._state(record.id)
+        run, resumed = await self._start_run(record, message, images)
+        translator = Translator(uuid.uuid4().hex[:8], compaction=self.compaction, terminal=self.terminal_output)
+        try:
+            await run.start()
+        except FileNotFoundError:
+            state.run = None
+            raise RequestError(-32603, "Freehand is not installed or not on PATH. Install it "
+                                       "(https://github.com/microsoft/FreeHand) or set FREEHAND_ACP_FREEHAND.")
+        except OSError as exc:
+            state.run = None
+            raise RequestError(-32603, f"Could not start Freehand: {exc}") from None
+        if not resumed and record.title:
+            await self._send(record.id, SessionInfoUpdate(title=record.title))
+        if state.mcp_servers and "mcp" not in state.told:
+            state.told.add("mcp")
+            await self._note(record.id, "MCP servers from the editor are not passed to Freehand",
+                             "Add them to Freehand itself with `freehand mcp add`.")
+        if state.cancel_requested:                    # cancelled while it was starting
+            await run.cancel()
+        try:
+            async for raw_event in run.events():
+                event = daemon.normalize(raw_event) if isinstance(run, daemon.DaemonRun) else raw_event
+                if event is None:
+                    continue
+                for update in translator.translate(event):
+                    await self._send(record.id, update)
+                kind = event.get("type")
+                if kind == "session" and event.get("id"):
+                    record.freehand_id = str(event["id"])
+                    self.store.save(record)
+                elif kind in ("model_call", "tool_end", "context_edit", "compaction", "result"):
+                    await self._send_usage(record)
+                for note in translator.notes:
+                    await self._note(record.id, "freehand-acp", note)
+                translator.notes.clear()
+            rc = await run.wait()
+        except asyncio.CancelledError:
+            # The request was abandoned (the client went away): stop Freehand the way a person would, so the
+            # session is left consistent and no run outlives the adapter.
+            await asyncio.shield(run.cancel())
+            raise
+        finally:
+            state.run = None
+        for update in translator.close_open("failed"):
+            await self._send(record.id, update)
+        await self._send_usage(record)
+        self.store.save(record)
+        if UNTRUSTED in run.stderr_text(40) and "trust" not in state.told:
+            state.told.add("trust")
+            await self._note(record.id, "Project instructions not loaded",
+                             "This folder is not trusted by Freehand, so its AGENTS.md and project skills are left "
+                             "out. Run `freehand` in the folder once and trust it.")
+        return await self._finish(record, run, translator, rc)
+
+    async def _start_run(self, record: SessionRecord, message: str,
+                         images: list[dict[str, str]]) -> tuple[Any, bool]:
+        """Create or resume the Freehand session and start its run; returns the run and whether it resumed one."""
+        state = self._state(record.id)
         if daemon.daemon_mode():
             resumed = bool(record.freehand_id)
             if not resumed:
@@ -401,8 +436,9 @@ class FreehandAgent:
                 record.freehand_id = await asyncio.to_thread(client.create_session, record.cwd)
                 self.store.save(record)
             await asyncio.to_thread(client.configure, record.freehand_id, record.model, record.effort)
-            run = daemon.DaemonRun(client, str(record.freehand_id), message,
-                                   [] if resumed else first_images)
+            # Freehand's Web API attaches images to this one message. Do not
+            # resend them with later resumed/steered turns.
+            run = self._daemon_run(client, record, message, [] if resumed else images)
         else:
             resumed = bool(record.freehand_id and freehand.session_dir(record.freehand_id))
             if not resumed:
@@ -418,33 +454,10 @@ class FreehandAgent:
                 argv += ["--effort", record.effort]
             run = FreehandRun(argv, record.cwd, message, env=dict(os.environ))
         state.run, state.cancel_requested = run, False
-        translator = Translator(uuid.uuid4().hex[:8], compaction=self.compaction, terminal=self.terminal_output)
-        await run.start()
-        if not resumed and record.title:
-            await self._send(record.id, SessionInfoUpdate(title=record.title))
-        try:
-            async for raw_event in run.events():
-                event = daemon.normalize(raw_event) if isinstance(run, daemon.DaemonRun) else raw_event
-                if event is None:
-                    continue
-                for update in translator.translate(event):
-                    await self._send(record.id, update)
-                kind = event.get("type")
-                if kind == "session" and event.get("id"):
-                    record.freehand_id = str(event["id"])
-                    self.store.save(record)
-                elif kind in ("model_call", "tool_end", "context_edit", "compaction", "result"):
-                    await self._send_usage(record)
-            rc = await run.wait()
-        finally:
-            state.run = None
-        for update in translator.close_open("failed"):
-            await self._send(record.id, update)
-        await self._send_usage(record)
-        self.store.save(record)
-        return await self._finish(record, run, translator, rc)
+        return run, resumed
 
-    async def _finish(self, record: SessionRecord, run: FreehandRun, translator: Translator,
+
+    async def _finish(self, record: SessionRecord, run: FreehandRun | daemon.DaemonRun, translator: Translator,
                       rc: int) -> PromptResponse:
         result = translator.result
         if run.cancelled:
@@ -469,7 +482,6 @@ class FreehandAgent:
         if state is None:
             return
         state.cancel_requested = True
-        state.steering.clear()                          # explicit Stop wins over pending Send Now
         for _queued, waiter, keep in state.prompt_queue:
             if not keep and not waiter.done():
                 waiter.set_result(PromptResponse(stop_reason="cancelled"))
@@ -522,6 +534,27 @@ class FreehandAgent:
         self.store.save(record)
         return record
 
+    def _daemon_run(self, client: Any, record: Any, message: str, images: list[dict[str, str]]) -> Any:
+        """Build a daemon run that resumes replay after an ACP process restart without resending the message."""
+        restore = record.pending_message == message
+        if restore:
+            images, last_event_id = record.pending_images, record.last_event_id
+        else:
+            last_event_id = None
+            record.pending_message, record.pending_images, record.last_event_id = message, images, None
+            self.store.save(record)
+        return daemon.DaemonRun(client, str(record.freehand_id), message, images,
+                                last_event_id=last_event_id,
+                                on_event=lambda seq, event: self._persist_daemon_event(record, seq, event))
+
+    def _persist_daemon_event(self, record: Any, seq: int | None, event: Any) -> None:
+        if seq is not None:
+            record.last_event_id = seq
+        if isinstance(event, dict) and event.get("type") == "turn_end":
+            record.pending_message, record.pending_images = None, []
+        if event is not None:                  # one save per event, not one for the id line and one for the event
+            self.store.save(record)
+
     async def _send(self, session_id: str, update: Any) -> None:
         if self.conn is None:
             return
@@ -557,6 +590,8 @@ class FreehandAgent:
         if record.model and record.model not in models:
             models.insert(0, record.model)
         default_effort = str(cfg.get("reasoning_effort") or "Freehand's default")
+        efforts = freehand.efforts(cfg, record.model or cfg.get("model"))
+        current_effort = freehand.fit_effort(record.effort, efforts) or DEFAULT
         return [
             SessionConfigOptionSelect(
                 type="select", id="model", name="Model", category="model",
@@ -565,34 +600,47 @@ class FreehandAgent:
                          *[SessionConfigSelectOption(value=m, name=m) for m in models]]),
             SessionConfigOptionSelect(
                 type="select", id="effort", name="Reasoning effort", category="thought_level",
-                current_value=record.effort or DEFAULT,
+                current_value=current_effort,
                 options=[SessionConfigSelectOption(value=DEFAULT, name=f"Default ({default_effort})"),
-                         *[SessionConfigSelectOption(value=e, name=e) for e in freehand.EFFORTS]]),
+                         *[SessionConfigSelectOption(value=e, name=e) for e in efforts]]),
         ]
 
     async def _load_models(self) -> None:
         """Load `freehand models` before the session response so clients that only render config_options on
-        session/new|load|resume see the full list. Refresh in the background when the first call failed or returned
-        nothing; those clients get the list through config_option_update."""
-        if self.models_loaded or self._models_started:
+        session/new|load|resume see the full list. A list older than MODELS_TTL_S is refreshed behind the response,
+        and a first call that failed is retried the same way; clients get the result through config_option_update."""
+        now = time.monotonic()
+        if self._models_started:
+            if now - self._models_at >= MODELS_TTL_S:
+                self._refresh_models()
             return
         self._models_started = True
         names = await asyncio.to_thread(fetch_models)
+        self._models_at = time.monotonic()
         self._models_arrived(names, push=False)
-        self.models_loaded = bool(names)
-        if names:
+        if not self.models_loaded:
+            self._refresh_models()
+
+    def _refresh_models(self) -> None:
+        """Fetch the list off the event loop and push it to open sessions when it arrives."""
+        if self._refresh_started:
             return
+        self._refresh_started = True
+        self._models_at = time.monotonic()
         loop = asyncio.get_running_loop()
 
         def work() -> None:
-            retry = fetch_models()
+            names = fetch_models()
             with contextlib.suppress(RuntimeError):           # the connection closed meanwhile
-                loop.call_soon_threadsafe(self._models_arrived, retry, True)
+                loop.call_soon_threadsafe(self._models_arrived, names, True)
         threading.Thread(target=work, name="freehand-models", daemon=True).start()
 
     def _models_arrived(self, names: list[str], push: bool = True) -> None:
-        self.models = names
-        if push and names:
+        self._refresh_started = False
+        if not names:                               # a failed refresh keeps the list already shown
+            return
+        self.models, self.models_loaded = names, True
+        if push:
             self._background(self._push_options())
 
     async def _push_options(self) -> None:

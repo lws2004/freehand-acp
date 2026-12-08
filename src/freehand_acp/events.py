@@ -125,7 +125,7 @@ def context_edit_text(data: dict[str, Any]) -> str:
     if isinstance(before, int) and isinstance(after, int):
         parts.append(f"{before} → {after} items")
     viewed = data.get("viewed")
-    if viewed:
+    if isinstance(viewed, (list, str)) and viewed:
         parts.append(f"viewing {len(viewed)} image{'s' * (len(viewed) != 1)}")
     return "The model edited its own context" + (f" ({', '.join(parts)})" if parts else "")
 
@@ -191,7 +191,8 @@ class Translator:
             if self.compaction:
                 return self.compaction_update(status, "Freehand compacted the context" if status == "completed"
                                               else "Freehand could not compact the context")
-            return [AgentThoughtChunk(content=text(f"\n[Freehand {'compacted' if status == 'completed' else 'could not compact'} the context]\n"))]
+            verb = "compacted" if status == "completed" else "could not compact"
+            return [AgentThoughtChunk(content=text(f"\n[Freehand {verb} the context]\n"))]
         if kind in ("retry", "transport_fallback"):
             reason = event.get("reason") or event.get("message") or ""
             what = "retrying the request" if kind == "retry" else "switching transport"

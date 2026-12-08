@@ -41,6 +41,9 @@ class SessionRecord:
     first_prompt: str | None = None            # Freehand keeps the first message inside task.md with its context
     model: str | None = None                   # chosen in the client; None leaves Freehand's own choice
     effort: str | None = None
+    last_event_id: int | None = None         # daemon SSE replay cursor, persisted across ACP restarts
+    pending_message: str | None = None       # message already sent to Freehand but not yet confirmed
+    pending_images: list[dict[str, str]] = field(default_factory=list)
     created: float = field(default_factory=time.time)
     updated: float = field(default_factory=time.time)
 

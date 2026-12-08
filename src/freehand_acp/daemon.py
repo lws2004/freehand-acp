@@ -7,6 +7,7 @@ events over local SSE. The adapter still speaks ACP; only the event source chang
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import subprocess
@@ -33,8 +34,8 @@ class DaemonClient:
         self.errors: list[str] = []
         self._trust_retried = False
 
-    def ensure(self) -> None:
-        if self.base and self.token:
+    def ensure(self, *, force: bool = False) -> None:
+        if self.base and self.token and not force:
             return
         try:
             proc = subprocess.run([*self.command, "web", "--background"], cwd=self.cwd,
@@ -55,13 +56,20 @@ class DaemonClient:
         self.base = urllib.parse.urlunsplit((url.scheme, url.netloc, "", "", ""))
         self.token = token
 
+    def invalidate(self) -> None:
+        """Forget a dead address so the next request starts or finds the current server."""
+        self.base = ""
+        self.token = ""
+
     def request(self, method: str, path: str, data: dict[str, Any] | None = None,
-                *, stream: bool = False) -> Any:
+                *, stream: bool = False, last_event_id: int | None = None,
+                retry: bool = True) -> Any:
         self.ensure()
         body = None if data is None else json.dumps(data, ensure_ascii=False).encode("utf-8")
-        req = urllib.request.Request(self.base + path, data=body, method=method,
-                                     headers={"Authorization": f"Bearer {self.token}",
-                                              "Content-Type": "application/json"})
+        headers = {"Authorization": f"Bearer {self.token}", "Content-Type": "application/json"}
+        if last_event_id is not None:
+            headers["Last-Event-ID"] = str(last_event_id)
+        req = urllib.request.Request(self.base + path, data=body, method=method, headers=headers)
         try:
             resp = urllib.request.urlopen(req, timeout=30 if not stream else None)
         except urllib.error.HTTPError as exc:
@@ -88,8 +96,15 @@ class DaemonClient:
                     finally:
                         self._trust_retried = False
             raise DaemonError(detail or f"Freehand service returned {exc.code}") from None
-        except (OSError, urllib.error.URLError) as exc:
-            raise DaemonError(f"Freehand service is unreachable: {exc}") from None
+        except (OSError, urllib.error.URLError):
+            # The resident server may have been recycled. Only safe calls are retried: POST /message may
+            # already have been queued, so replaying it would duplicate a turn.
+            if retry and (method == "GET" or path.endswith("/config") or path.endswith("/flag")):
+                self.invalidate()
+                self.ensure(force=True)
+                return self.request(method, path, data, stream=stream,
+                                    last_event_id=last_event_id, retry=False)
+            raise DaemonError("Freehand service is unreachable") from None
         if stream:
             return resp
         try:
@@ -106,7 +121,7 @@ class DaemonClient:
         if not sid:
             raise DaemonError("Freehand service created no session")
         # Keep ACP sessions out of the desktop sidebar, while leaving them searchable.
-        with __import__("contextlib").suppress(Exception):
+        with contextlib.suppress(Exception):
             self.request("POST", f"/api/sessions/{sid}/flag", {"name": "archived", "on": True})
         return sid
 
@@ -122,20 +137,29 @@ class DaemonClient:
         self.request("POST", f"/api/sessions/{sid}/message", data)
 
     def interrupt(self, sid: str) -> None:
-        with __import__("contextlib").suppress(Exception):
+        with contextlib.suppress(Exception):
             self.request("POST", f"/api/sessions/{sid}/interrupt", {})
 
-    def events(self, sid: str) -> Any:
-        return self.request("GET", f"/api/sessions/{sid}/events", stream=True)
+    def events(self, sid: str, last_event_id: int | None = None) -> Any:
+        return self.request("GET", f"/api/sessions/{sid}/events", stream=True,
+                            last_event_id=last_event_id)
+
+
+RECONNECT_LIMIT = 5                                # consecutive reconnects without an event before giving up
+RECONNECT_DELAYS = (0.5, 1.0, 2.0, 4.0, 8.0)      # seconds to wait before each, the last repeated
 
 
 class DaemonRun:
     """One prompt delivered to a resident Freehand Controller, read back as normalized JSON events."""
 
     def __init__(self, client: DaemonClient, sid: str, message: str,
-                 images: list[dict[str, str]] | None = None) -> None:
+                 images: list[dict[str, str]] | None = None, *, last_event_id: int | None = None,
+                 on_event: Any = None) -> None:
         self.client, self.sid, self.message = client, sid, message
         self.images = images or []
+        self.last_event_id = last_event_id
+        self.on_event = on_event
+        self.already_sent = last_event_id is not None
         self.queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
         self.loop: asyncio.AbstractEventLoop | None = None
         self.pump: threading.Thread | None = None
@@ -152,36 +176,75 @@ class DaemonRun:
         if not await asyncio.to_thread(ready.wait, 10):
             self.stop.set()
             raise DaemonError("Freehand's event stream did not open")
-        await asyncio.to_thread(self.client.send, self.sid, self.message, self.images)
+        if not self.already_sent:
+            await asyncio.to_thread(self.client.send, self.sid, self.message, self.images)
+            self.already_sent = True
+
+    def _pause(self, failures: int) -> bool:
+        """Wait before the next reconnect: True when the run was stopped in the meantime."""
+        return self.stop.wait(RECONNECT_DELAYS[min(failures, len(RECONNECT_DELAYS)) - 1])
 
     def _read(self, ready: threading.Event) -> None:
         resp = None
+        last_event_id = self.last_event_id
+        failures = 0                                   # reconnects since the last event read, not since the turn began
         try:
-            resp = self.client.events(self.sid)
-            self.response = resp
-            ready.set()
-            for raw in resp:
-                if self.stop.is_set():
-                    break
-                line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
-                if not line.startswith("data:"):
-                    continue
+            while not self.stop.is_set():
                 try:
-                    event = json.loads(line[5:].strip())
-                except ValueError:
-                    continue
-                if isinstance(event, dict) and self.loop is not None:
-                    self.loop.call_soon_threadsafe(self.queue.put_nowait, event)
-                    if event.get("type") == "turn_end":
-                        self.loop.call_soon_threadsafe(self.queue.put_nowait, None)
+                    resp = self.client.events(self.sid, last_event_id)
+                except Exception:
+                    # The server may still be starting after a recycle; opening again is safe (no message sent).
+                    failures += 1
+                    if failures > RECONNECT_LIMIT:
+                        raise
+                    if self._pause(failures):
                         return
+                    continue
+                self.response = resp
+                ready.set()
+                progressed = False
+                for raw in resp:
+                    if self.stop.is_set():
+                        return
+                    line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
+                    if line.startswith("id:"):
+                        value = line[3:].strip()
+                        if value.isdigit():
+                            last_event_id = int(value)
+                            self.last_event_id = last_event_id
+                            if self.on_event is not None:
+                                self.on_event(last_event_id, None)
+                        continue
+                    if not line.startswith("data:"):
+                        continue
+                    try:
+                        event = json.loads(line[5:].strip())
+                    except ValueError:
+                        continue
+                    if isinstance(event, dict) and self.loop is not None:
+                        progressed = True
+                        if self.on_event is not None:
+                            self.on_event(last_event_id, event)
+                        self.loop.call_soon_threadsafe(self.queue.put_nowait, event)
+                        if event.get("type") == "turn_end":
+                            self.loop.call_soon_threadsafe(self.queue.put_nowait, None)
+                            return
+                # The stream ended without turn_end (server recycled): retry from the last event.
+                with contextlib.suppress(Exception):
+                    resp.close()
+                resp = None
+                failures = 0 if progressed else failures + 1
+                if failures > RECONNECT_LIMIT:
+                    raise DaemonError("Freehand's event stream kept ending before the turn finished")
+                if failures and self._pause(failures):
+                    return
         except Exception as exc:                            # surfaced by the run, not shown to the model
             self.errors.append(f"{exc.__class__.__name__}: {exc}")
             if self.loop is not None:
                 self.loop.call_soon_threadsafe(self.queue.put_nowait, None)
         finally:
             if resp is not None:
-                with __import__("contextlib").suppress(Exception):
+                with contextlib.suppress(Exception):
                     resp.close()
             if self.response is resp:
                 self.response = None
@@ -205,7 +268,7 @@ class DaemonRun:
         await asyncio.to_thread(self.client.interrupt, self.sid)
         resp, self.response = self.response, None
         if resp is not None:
-            with __import__("contextlib").suppress(Exception):
+            with contextlib.suppress(Exception):
                 resp.close()
         # A client can block inside the SSE response iterator; closing it may not wake the reader.
         # End the consumer independently so the prompt returns as soon as Stop is pressed.

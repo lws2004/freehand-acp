@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- List sessions 50 at a time with `next_cursor`, and rescan Freehand's own sessions at most every 5 seconds.
+- Refresh the model list in the background after 5 minutes; a failed refresh keeps the list already shown.
+- Escape a file path inside a `<file path="…">` block; drop an unused session field and tidy imports.
+- Answer every queued prompt, including when the running turn fails, and return the running prompt's own stop
+  reason instead of a blanket `end_turn`; a turn stopped by steering still reports `end_turn`.
+- Persist a daemon event's replay cursor once per event instead of once for its id line and again for the event.
+- Run the test suite in parallel (`pytest-xdist`); a fake slow command waits 3s instead of 30s.
+- Reconnect the daemon event stream with backoff and a limit, and retry a stream that never opened: a server
+  that keeps recycling, or is not back yet, ends the turn with an error instead of looping.
+- Offer only the reasoning efforts the current model takes, read from Freehand's `models.json` (as
+  `freehand --effort` does), instead of always listing low/medium/high/xhigh/max.
 - Make the resident Web/daemon transport the default; set `FREEHAND_ACP_MODE=headless` to opt into one process per prompt.
 - Archive daemon-created sessions in Freehand's Web/UI list so they stay searchable without filling the sidebar.
 - Send ACP image blocks as native Web API attachments in daemon mode; headless mode keeps path-based image delivery.

@@ -65,10 +65,12 @@ def main(argv: list[str]) -> int:
         emit({"type": "tool_start", "name": "bash", "args": args})
         journal(d, kind="tool_call", tool="bash", args=json.dumps(args))
         try:
-            time.sleep(30)
+            time.sleep(3)                             # the command says sleep 30; wait less so tests stay quick
         except KeyboardInterrupt:
             journal(d, kind="interrupt")
             return 130
+        emit({"type": "text", "delta": "Done."})
+        emit({"type": "result", "status": "done", "summary": "Done."})
         return 0
     emit({"type": "reasoning", "delta": "Thinking it over."})
     emit({"type": "text", "delta": ""})

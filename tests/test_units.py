@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import base64
+import json
 from pathlib import Path
 
 import pytest
 
-from freehand_acp import events, paths
+from freehand_acp import events, freehand, paths
 from freehand_acp.events import Translator
 from freehand_acp.prompt import build_prompt
 
@@ -145,3 +146,30 @@ def test_newer_schema_is_noted() -> None:
     t = Translator("r1", compaction=False)
     t.translate({"type": "session", "schema": 2})
     assert t.notes and "schema 2" in t.notes[0]
+
+
+# ---- efforts ----------------------------------------------------------------------------------------------------- #
+def test_efforts_follow_the_model_and_its_service(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("FREEHAND_HOME", str(tmp_path))
+    (tmp_path / "models.json").write_text(json.dumps(
+        {"efforts": {"127.0.0.1": {"deepseek-v4.1-flash": "low high xhigh max"}}}), encoding="utf-8")
+    cfg = {"model": "auto/deepseek-v4.1-flash", "gateway": {"api_base": "http://127.0.0.1:3425/v1"}}
+    assert freehand.efforts(cfg) == ["low", "high", "xhigh", "max"]
+    assert freehand.efforts(cfg, "deepseek-v4.1-flash") == ["low", "high", "xhigh", "max"]
+    assert freehand.efforts(cfg, "some-other-model") == list(freehand.EFFORTS)
+    assert freehand.efforts({"model": "auto/deepseek-v4.1-flash"}) == list(freehand.EFFORTS)
+    (tmp_path / "models.json").unlink()
+    assert freehand.efforts(cfg) == list(freehand.EFFORTS)
+
+def test_fit_effort_picks_the_nearest_offered_level() -> None:
+    assert freehand.fit_effort("medium", ["low", "high", "max"]) == "high"
+    assert freehand.fit_effort("medium", ["high"]) == "high"
+    assert freehand.fit_effort("max", ["low", "medium"]) == "medium"
+    assert freehand.fit_effort("low", ["none", "high"]) == "high"
+    assert freehand.fit_effort("medium", ["low", "medium", "high"]) == "medium"
+    assert freehand.fit_effort(None, ["low"]) is None and freehand.fit_effort("low", []) == "low"
+
+
+def test_resource_path_is_escaped_in_its_attribute(tmp_path: Path) -> None:
+    out, _ = build_prompt([{"type": "resource", "resource": {"uri": 'file:///tmp/a"b.md', "text": "x"}}], tmp_path)
+    assert '<file path="/tmp/a&quot;b.md">' in out

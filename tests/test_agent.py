@@ -10,8 +10,9 @@ from types import SimpleNamespace
 import pytest
 from acp import RequestError
 
+from freehand_acp import agent as agent_module
 from freehand_acp.agent import FreehandAgent
-from freehand_acp.store import Store
+from freehand_acp.store import SessionRecord, Store
 
 
 def run(coro):
@@ -113,6 +114,37 @@ def test_model_and_effort_options(env, conn) -> None:
     assert any(c["argv"] == ["models"] for c in calls(env))
 
 
+def test_effort_options_follow_the_model(env, conn) -> None:
+    env["fh_home"].mkdir(parents=True, exist_ok=True)
+    (env["fh_home"] / "config.json").write_text(json.dumps({
+        "model": "auto/fake-model-a", "reasoning_effort": "high",
+        "gateway": {"api_base": "http://127.0.0.1:3425/v1"}}))
+    (env["fh_home"] / "models.json").write_text(json.dumps(
+        {"efforts": {"127.0.0.1": {"fake-model-a": "low high", "fake-model-b": "low medium high",
+                                  "fake-model-c": "high"}}}))
+    agent = make(env, conn)
+
+    async def go():
+        s = await agent.new_session(cwd=str(env["work"]))
+        listed = next(o for o in s.config_options if o.id == "effort")
+        with pytest.raises(RequestError):
+            await agent.set_config_option(config_id="effort", session_id=s.session_id, value="medium")
+        switched = await agent.set_config_option(config_id="model", session_id=s.session_id, value="fake-model-b")
+        await agent.set_config_option(config_id="effort", session_id=s.session_id, value="medium")
+        narrowed = await agent.set_config_option(config_id="model", session_id=s.session_id, value="fake-model-c")
+        return listed, switched, narrowed
+
+    listed, switched, narrowed = run(go())
+    assert [o.value for o in listed.options] == ["default", "low", "high"]
+    assert listed.options[0].name == "Default (high)"
+    assert [o.value for o in next(o for o in switched.config_options if o.id == "effort").options] == \
+        ["default", "low", "medium", "high"]
+    stale = agent._config_options(SimpleNamespace(model="fake-model-a", effort="medium"))
+    assert next(o for o in stale if o.id == "effort").current_value == "high"
+    narrowed_effort = next(o for o in narrowed.config_options if o.id == "effort")
+    assert narrowed_effort.current_value == "high" and [o.value for o in narrowed_effort.options] == ["default", "high"]
+
+
 def test_steering_without_active_turn_requires_prompt(env, conn) -> None:
     agent = make(env, conn)
 
@@ -141,6 +173,19 @@ def test_steering_rejects_non_content_prompts(env, conn, bad_prompt) -> None:
         finally:
             await agent.cancel(session_id=s.session_id)
             await task
+
+    with pytest.raises(RequestError) as exc:
+        run(go())
+    assert exc.value.code == -32602
+
+
+@pytest.mark.parametrize("bad_prompt", [True, False, 1, [True], {"prompt": True}])
+def test_prompt_rejects_non_content_prompts(env, conn, bad_prompt) -> None:
+    agent = make(env, conn)
+
+    async def go():
+        s = await agent.new_session(cwd=str(env["work"]))
+        return await agent.prompt(session_id=s.session_id, prompt=bad_prompt)
 
     with pytest.raises(RequestError) as exc:
         run(go())
@@ -240,6 +285,57 @@ def test_prompt_queues_while_a_turn_is_running(env, conn) -> None:
 
 
 
+def test_every_queued_prompt_is_answered(env, conn) -> None:
+    agent = make(env, conn)
+
+    async def go():
+        s = await agent.new_session(cwd=str(env["work"]))
+        first = asyncio.create_task(agent.prompt(session_id=s.session_id, prompt=text("SLOW please")))
+        for _ in range(100):
+            await asyncio.sleep(0.05)
+            if "tool_call" in conn.kinds():
+                break
+        second = asyncio.create_task(agent.prompt(session_id=s.session_id, prompt=text("Second queued")))
+        third = asyncio.create_task(agent.prompt(session_id=s.session_id, prompt=text("Third queued")))
+        await asyncio.sleep(0.1)                  # both are in the queue before the first turn ends
+        r1, r2, r3 = await first, await second, await third
+        return r1, r2, r3
+
+    r1, r2, r3 = run(go())
+    assert [r.stop_reason for r in (r1, r2, r3)] == ["end_turn", "end_turn", "end_turn"]
+    assert [p["task"] for p in prompts(env)] == ["SLOW please", "Second queued", "Third queued"]
+
+
+def test_queued_prompts_are_answered_when_the_turn_fails(env, conn) -> None:
+    agent = make(env, conn)
+
+    async def go():
+        s = await agent.new_session(cwd=str(env["work"]))
+        state = agent._state(s.session_id)
+        waiter = asyncio.get_running_loop().create_future()
+        state.prompt_queue.append((text("never runs"), waiter, False))
+        agent._answer_queue(state, RequestError(-32603, "boom"))
+        assert state.prompt_queue == []
+        with pytest.raises(RequestError):
+            await waiter
+
+    run(go())
+
+
+def test_daemon_event_persists_once_per_event(env) -> None:
+    store = Store(env["acp_home"])
+    record = SessionRecord(id="acp-persist", cwd=str(env["work"]), client_cwd=str(env["work"]))
+    store.save(record)
+    agent = FreehandAgent(store)
+    agent._persist_daemon_event(record, 7, None)          # the id line alone says nothing new to keep
+    assert store.get(record.id).last_event_id is None
+    agent._persist_daemon_event(record, 7, {"type": "text", "delta": "hi"})
+    assert store.get(record.id).last_event_id == 7
+    agent._persist_daemon_event(record, 8, {"type": "turn_end", "status": "done"})
+    saved = store.get(record.id)
+    assert saved.last_event_id == 8 and saved.pending_message is None
+
+
 def test_cancel_interrupts_the_run(env, conn) -> None:
     agent = make(env, conn)
 
@@ -315,6 +411,37 @@ def test_list_and_load(env, conn) -> None:
     assert "hi" in shown and "outputs" not in shown and "$ echo hi" not in shown
     assert any("edited its own context" in u.title for u in replayed.of("tool_call"))
     assert "usage_update" in replayed.kinds()
+
+
+def test_list_sessions_pages(env, conn, monkeypatch) -> None:
+    store = Store(env["acp_home"])
+    for n in range(3):
+        d = env["fh_home"] / "sessions" / f"2026010{n}-000000-abcdef"
+        (d / "log").mkdir(parents=True)
+        (d / "session.json").write_text(json.dumps({"id": d.name, "cwd": str(env["work"])}))
+        store.save(SessionRecord(id=f"acp-page{n}", cwd=str(env["work"]), client_cwd=str(env["work"]),
+                                 freehand_id=d.name, title=f"Page {n}"))
+    monkeypatch.setattr(agent_module, "SESSIONS_PAGE", 2)
+    agent = make(env, conn)
+
+    async def go():
+        first = await agent.list_sessions(cwd=str(env["work"]))
+        second = await agent.list_sessions(cwd=str(env["work"]), cursor=first.next_cursor)
+        return first, second
+
+    first, second = run(go())
+    assert len(first.sessions) == 2 and first.next_cursor == "2"
+    assert len(second.sessions) == 1 and second.next_cursor is None
+    assert {x.session_id for x in first.sessions + second.sessions} == {"acp-page0", "acp-page1", "acp-page2"}
+
+
+def test_list_sessions_caches_the_external_scan(env, conn, monkeypatch) -> None:
+    calls: list[str] = []
+    monkeypatch.setattr(agent_module.freehand, "sessions_in", lambda cwd: calls.append(cwd) or [])
+    agent = make(env, conn)
+    run(agent.list_sessions(cwd=str(env["work"])))
+    run(agent.list_sessions(cwd=str(env["work"])))
+    assert len(calls) == 1
 
 
 def test_load_session_started_in_freehand(env, conn) -> None:
@@ -443,3 +570,21 @@ def test_terminal_output_for_clients_that_render_it(env, conn) -> None:
         assert end["content"][0]["type"] == "terminal"
         assert end["_meta"]["terminal_output"]["data"] == "hi\n"
         assert end["_meta"]["terminal_exit"]["exit_code"] == 0
+
+
+def test_model_list_refreshes_after_its_ttl(env, conn, monkeypatch) -> None:
+    calls: list[str] = []
+    monkeypatch.setattr(agent_module, "fetch_models", lambda: calls.append("fetch") or ["fake-model-a"])
+    agent = make(env, conn)
+
+    async def go():
+        agent._models_started, agent.models_loaded, agent.models = True, True, ["old-model"]
+        agent._models_at = time.monotonic()
+        await agent._load_models()
+        assert calls == []                        # still fresh: no extra process
+        agent._models_at = time.monotonic() - agent_module.MODELS_TTL_S - 1
+        await agent._load_models()
+        await asyncio.sleep(0.3)                  # the refresh runs off the loop
+        return agent.models
+
+    assert run(go()) == ["fake-model-a"] and len(calls) == 1
