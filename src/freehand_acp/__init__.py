@@ -6,4 +6,4 @@ prints into ACP session updates. Freehand itself is not changed and not imported
 headless JSON events, which Freehand versions with a schema number.
 """
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"

@@ -159,7 +159,7 @@ editor ──ACP (stdio)──▶ freehand-acp ──▶ Freehand (daemon Web AP
 
 ## Status
 
-Alpha (0.1.0), written against Freehand 0.1.1 (JSON event schema 1) and ACP protocol v1.
+Alpha, written against Freehand 0.1.1 (JSON event schema 1) and ACP protocol v1.
 
 - **Unit and integration tests** run offline against a fake `freehand` (`tests/fake_freehand.py`), including a full
   ACP connection over stdio.

@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.2.0
+
+Daemon transport by default, queued turns, resilient streams and per-model efforts.
 
 - List sessions 50 at a time with `next_cursor`, and rescan Freehand's own sessions at most every 5 seconds.
 - Refresh the model list in the background after 5 minutes; a failed refresh keeps the list already shown.
@@ -22,7 +24,7 @@
   queued prompts. Steering outcomes: `{"outcome":"queued"}` by default, `{"outcome":"injected"}` with
   `interrupt: true` (OpenIDEA Stop+Send Now, not Freehand's mid-turn `steer` which needs a live WebSocket channel).
 
-## 0.1.0 (unreleased)
+## 0.1.0
 
 First version.
 
