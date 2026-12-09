@@ -66,6 +66,13 @@ STOP = {"done": "end_turn", "replied": "end_turn", "idle": "end_turn", "stopped_
         "context_full": "max_tokens", "stopped_refusal": "refusal", "interrupted": "cancelled"}
 SOFT_STOPS = ("stopped_max_cost", "stopped_usage_limit")       # the turn ends; the person is told why
 UNTRUSTED = "This folder is not trusted"
+# Another Freehand process (a terminal, the browser, another editor window) holds the session, so Freehand did not take
+# the prompt. Its SessionBusy says so; up to 0.1.4 `-p` lets it escape as a traceback (exit 1), later Freehand may end
+# with a `result` line carrying the same words (microsoft/FreeHand#427).
+BUSY_WORDS = "is already running in another Freehand process"
+_BUSY_TRACEBACK = re.compile(r"^[\w.]*\bSessionBusy: ")
+RUNNING_ELSEWHERE = ("Session is running in another Freehand process; the prompt was not sent. Let it finish there, "
+                     "or close it, then send the prompt again.")
 _AUTH_WORDS = re.compile(r"log ?in|sign(ed)? in|api key|credential|unauthori[sz]ed|401", re.IGNORECASE)
 _MODEL_NAME = re.compile(r"^[A-Za-z0-9][\w.:/@+-]*$")
 
@@ -301,6 +308,8 @@ class FreehandAgent:
         result = translator.result
         if run.cancelled:
             return PromptResponse(stop_reason="cancelled")
+        if running_elsewhere(run, result):
+            raise RequestError(-32000, RUNNING_ELSEWHERE, {"sessionId": record.id})
         if result is None:
             detail = run.stderr_text() or "\n".join(run.other_output[-5:])
             raise RequestError(-32603, f"Freehand exited with code {rc} before finishing."
@@ -456,6 +465,13 @@ def fetch_models() -> list[str]:
     if out.returncode != 0:
         return []
     return [line.strip() for line in out.stdout.splitlines() if _MODEL_NAME.match(line.strip())]
+
+
+def running_elsewhere(run: FreehandRun, result: dict[str, Any] | None) -> bool:
+    """Freehand left the prompt alone because another Freehand process runs the session."""
+    if result is not None:
+        return result.get("status") == "error" and BUSY_WORDS in str(result.get("summary") or "")
+    return any(_BUSY_TRACEBACK.match(line) for line in run.stderr_tail)
 
 
 def not_found(session_id: str) -> RequestError:

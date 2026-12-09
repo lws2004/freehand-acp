@@ -16,5 +16,8 @@ First version.
   including sessions started in Freehand itself in the same folder.
 - Windows paths from an editor on Windows translated for Freehand running in WSL.
 - Terminal sign-in (`freehand-acp --login` runs `freehand login`) for clients that support it.
+- A prompt to a session another Freehand process is running (a terminal, the browser, another editor window) fails
+  with `-32000` "Session is running in another Freehand process; the prompt was not sent." instead of Freehand's
+  traceback; both the traceback of Freehand 0.1.4 and a `result` line (microsoft/FreeHand#427) are recognised.
 - Passes the mandatory and capability requirements of acp-tck v0.5.0 (protocol v1). The one advisory gap is
   ACP-SESSION-004: MCP servers configured in the editor are not passed to Freehand.

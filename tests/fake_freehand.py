@@ -2,7 +2,9 @@
 
 The prompt (standard input) picks the script: SLOW waits in a command until interrupted, FAIL ends in an error,
 NOAUTH fails before a session exists, CRASH exits without a result, EDIT edits the context, FAILTOOL has a command
-exit 1, MAXTURNS stops at the turn limit, UNTRUSTED warns about the folder. Every call is logged to $FAKE_FH_LOG.
+exit 1, MAXTURNS stops at the turn limit, UNTRUSTED warns about the folder. On --resume, BUSYTRACE and BUSYRESULT find
+the session held by another Freehand process, as Freehand 0.1.4 reports it (a traceback) and as a fix of #427 would (a
+result line, exit 2). Every call is logged to $FAKE_FH_LOG.
 """
 from __future__ import annotations
 
@@ -37,6 +39,19 @@ def main(argv: list[str]) -> int:
         print("fake-model-a\nfake-model-b")
         return 0
     resume = argv[argv.index("--resume") + 1] if "--resume" in argv else None
+    if resume and ("BUSYTRACE" in task or "BUSYRESULT" in task):
+        d = HOME / "sessions" / resume
+        busy = f"session {resume} is already running in another Freehand process"
+        emit({"type": "session", "schema": 1, "id": resume, "path": str(d), "version": "0.1.4", "resumed": True})
+        if "BUSYTRACE" in task:
+            print("Traceback (most recent call last):\n"
+                  '  File "freehand/runtime/agent.py", line 1584, in _session_lock\n'
+                  f'    raise SessionBusy(f"session {{self.h.name}} is already running in another Freehand process")'
+                  f"\nfreehand.runtime.agent.SessionBusy: {busy}", file=sys.stderr)
+            return 1
+        print(busy, file=sys.stderr)
+        emit({"type": "result", "status": "error", "summary": busy, "session": str(d)})
+        return 2
     if "NOAUTH" in task:
         print("Not signed in with ChatGPT (`freehand login`).", file=sys.stderr)
         emit({"type": "result", "status": "error", "summary": "Not signed in (`freehand login`), and no API key."})

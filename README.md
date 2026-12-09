@@ -120,6 +120,9 @@ Any client that can start an ACP agent over standard input and output can run `f
   the editor's `env` setting for the agent. A gateway that gets no key may answer with an unhelpful error page.
 - **Folder trust.** Like `freehand -p`, a session in a folder you have not trusted in Freehand runs without that
   folder's `AGENTS.md` and project skills; the adapter tells you once. Run `freehand` in the folder and trust it.
+- **One Freehand at a time per session.** While a terminal, the browser or another editor window is running a
+  session, a prompt to it here fails with "Session is running in another Freehand process" (`-32000`) and is not
+  sent; send it again once the other one is done.
 - The first message of a session is replayed from the adapter's own record (Freehand stores it with the environment
   block in front); later messages come from Freehand's journal.
 

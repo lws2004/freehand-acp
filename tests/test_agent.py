@@ -152,6 +152,22 @@ def test_errors(env, conn) -> None:
     assert run(go("MAXTURNS")).stop_reason == "max_turn_requests"
 
 
+@pytest.mark.parametrize("form", ["BUSYTRACE", "BUSYRESULT"])
+def test_a_session_another_freehand_is_running(env, conn, form) -> None:
+    agent = make(env, conn)
+
+    async def go():
+        s = await agent.new_session(cwd=str(env["work"]))
+        await agent.prompt(session_id=s.session_id, prompt=text("hello"))
+        with pytest.raises(RequestError) as e:
+            await agent.prompt(session_id=s.session_id, prompt=text(f"{form} again"))
+        return s.session_id, e.value
+
+    sid, error = run(go())
+    assert error.code == -32000 and str(error).startswith("Session is running in another Freehand process")
+    assert "Traceback" not in str(error) and error.data == {"sessionId": sid}
+
+
 def test_notes_for_untrusted_folder_and_mcp(env, conn) -> None:
     agent = make(env, conn, notices=True)
 
