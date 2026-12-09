@@ -21,7 +21,8 @@ from freehand_acp.events import AgentMessageChunk, AgentThoughtChunk, text
 
 _SESSION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 LEVELS = ("none", "low", "medium", "high", "xhigh", "max")   # in order; "none" turns thinking off
-EFFORTS = LEVELS[1:]                                         # offered when a model's levels are unknown
+EFFORTS = LEVELS                                             # offered when a model's levels are unknown
+EFFORT_NAMES = {"none": "none (thinking off)"}
 
 
 def command() -> list[str]:

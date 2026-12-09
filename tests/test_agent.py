@@ -99,15 +99,18 @@ def test_model_and_effort_options(env, conn) -> None:
         assert [o.value for o in initial_models] == ["default", "fake-model-a", "fake-model-b"]
         ids = [o.id for o in s.config_options]
         resp = await agent.set_config_option(config_id="model", session_id=s.session_id, value="fake-model-b")
+        none = await agent.set_config_option(config_id="effort", session_id=s.session_id, value="none")
         await agent.set_config_option(config_id="effort", session_id=s.session_id, value="low")
         with pytest.raises(RequestError):
             await agent.set_config_option(config_id="effort", session_id=s.session_id, value="extreme")
         await agent.prompt(session_id=s.session_id, prompt=text("hi"))
         await asyncio.sleep(0.5)                       # the background `freehand models`
-        return ids, resp
+        return ids, resp, none
 
-    ids, resp = run(go())
+    ids, resp, none = run(go())
     assert ids == ["model", "effort"]
+    effort = next(o for o in none.config_options if o.id == "effort")
+    assert effort.current_value == "none" and "none" in [x.value for x in effort.options]
     assert next(o for o in resp.config_options if o.id == "model").current_value == "fake-model-b"
     argv = prompts(env)[0]["argv"]
     assert argv[argv.index("--model") + 1] == "fake-model-b" and argv[argv.index("--effort") + 1] == "low"
@@ -373,6 +376,22 @@ def test_errors(env, conn) -> None:
         run(go("CRASH"))
     assert "code 3" in str(e.value) and "fake crash" in str(e.value)
     assert run(go("MAXTURNS")).stop_reason == "max_turn_requests"
+
+
+@pytest.mark.parametrize("form", ["BUSYTRACE", "BUSYRESULT"])
+def test_a_session_another_freehand_is_running(env, conn, form) -> None:
+    agent = make(env, conn)
+
+    async def go():
+        s = await agent.new_session(cwd=str(env["work"]))
+        await agent.prompt(session_id=s.session_id, prompt=text("hello"))
+        with pytest.raises(RequestError) as e:
+            await agent.prompt(session_id=s.session_id, prompt=text(f"{form} again"))
+        return s.session_id, e.value
+
+    sid, error = run(go())
+    assert error.code == -32000 and str(error).startswith("Session is running in another Freehand process")
+    assert "Traceback" not in str(error) and error.data == {"sessionId": sid}
 
 
 def test_notes_for_untrusted_folder_and_mcp(env, conn) -> None:

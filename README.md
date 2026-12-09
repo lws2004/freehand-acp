@@ -12,6 +12,14 @@ service (`freehand web --background`), which keeps a resident session and stream
 Freehand's events into what the editor shows: the streamed reply, the model's reasoning, each command with its output,
 the context meter, and the moments the model edits its own context. Freehand itself is not changed or imported.
 
+> **Freehand now has its own ACP agent.** Since Freehand 0.1.4, `freehand acp` speaks ACP directly; see Freehand's
+> [ACP guide](https://github.com/microsoft/FreeHand/blob/main/docs/acp.md). Start there if the minimum is enough.
+> This adapter takes another route (a resident Web server by default, headless mode by choice) and adds what the
+> built-in agent does not: model and reasoning-effort pickers in the editor, a session list (including sessions
+> started in Freehand's terminal or browser interface), the context meter, Stop/Send Now, and the Windows paths an
+> editor on Windows sends, translated for Freehand in WSL. The built-in agent, for its part, shows command output
+> while a command runs and gives Freehand the MCP servers the editor supplies; this adapter does neither.
+
 ## What you get
 
 | In the editor | From Freehand |
@@ -133,6 +141,9 @@ it records the folder as untrusted and continues without project-local instructi
   the editor's `env` setting for the agent. A gateway that gets no key may answer with an unhelpful error page.
 - **Folder trust.** Like `freehand -p`, a session in a folder you have not trusted in Freehand runs without that
   folder's `AGENTS.md` and project skills; the adapter tells you once. Run `freehand` in the folder and trust it.
+- **One Freehand at a time per session.** While a terminal, the browser or another editor window is running a
+  session, a prompt to it here fails with "Session is running in another Freehand process" (`-32000`) and is not
+  sent; send it again once the other one is done.
 - The first message of a session is replayed from the adapter's own record (Freehand stores it with the environment
   block in front); later messages come from Freehand's journal.
 
@@ -159,10 +170,16 @@ editor ──ACP (stdio)──▶ freehand-acp ──▶ Freehand (daemon Web AP
 
 ## Status
 
-Alpha, written against Freehand 0.1.1 (JSON event schema 1) and ACP protocol v1.
+Alpha, written against Freehand 0.1.1 (JSON event schema 1) and ACP protocol v1. Checked with Freehand 0.1.4
+against a scripted model service: new session, a command, cancelling it, resuming, listing, loading, usage, and the
+model and effort settings.
 
 - **Unit and integration tests** run offline against a fake `freehand` (`tests/fake_freehand.py`), including a full
   ACP connection over stdio.
+- **A smoke test against the real Freehand** (`tests/upstream/smoke.py`), offline with a scripted model service: two
+  adapter processes as two editor windows, a command with its output and exit status, a failing command, cancelling,
+  going on after it, the model and effort reaching the service, listing, loading, and a prompt while the other window
+  runs the session. CI runs it against the release on PyPI on every push, and daily against Freehand's `main` too.
 - **[acp-tck](https://github.com/agentclientprotocol/acp-tck) v0.5.0** (protocol v1): conformant, with every
   mandatory and capability requirement that applies passing. The one advisory requirement not met is
   ACP-SESSION-004 (connect to MCP servers sent by the client), by design; see Limitations. CI runs it on every push.
@@ -183,8 +200,15 @@ uv run pyflakes src tests scripts
 uv run pytest -q
 ```
 
-The tests run offline against `tests/fake_freehand.py`, a stand-in that prints scripted events. To try the adapter
-against the real Freehand and model (this costs what the runs cost):
+The tests run offline against `tests/fake_freehand.py`, a stand-in that prints scripted events. The smoke test runs
+the real Freehand against a scripted model service, in a temporary `FREEHAND_HOME`, so it is free and leaves your
+own Freehand settings alone:
+
+```bash
+FREEHAND_ACP_FREEHAND="$(command -v freehand)" uv run python tests/upstream/smoke.py
+```
+
+To try the adapter against the real Freehand and model (this costs what the runs cost):
 
 ```bash
 uv run python scripts/try_client.py ~/some/folder "Create hello.py and run it" "cancel:20:Run sleep 120" load
