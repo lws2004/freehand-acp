@@ -6,6 +6,14 @@ Use [Freehand](https://github.com/microsoft/FreeHand) from editors that speak th
 > **Unofficial.** This is an independent adapter, not part of Freehand and not affiliated with Microsoft. It was
 > written for [microsoft/FreeHand#67](https://github.com/microsoft/FreeHand/issues/67).
 
+> **Freehand now has its own ACP agent.** Since Freehand 0.1.4, `freehand acp` speaks ACP directly; see Freehand's
+> [ACP guide](https://github.com/microsoft/FreeHand/blob/main/docs/acp.md). Start there. This adapter takes another
+> route (Freehand's headless mode, one run per prompt) and, as of Freehand 0.1.4, offers a few things the built-in
+> agent does not: model and reasoning-effort pickers in the editor, a session list (including sessions started in
+> Freehand's terminal or browser interface), the context meter, and the Windows paths an editor on Windows sends,
+> translated for Freehand in WSL. The built-in agent, for its part, shows command output while a command runs and
+> gives Freehand the MCP servers the editor supplies; this adapter does neither.
+
 The editor starts `freehand-acp` and talks ACP to it. For each prompt the adapter runs Freehand's own headless mode,
 `freehand -p - --json` (with `--resume` after the first prompt), and turns the events Freehand prints into what the
 editor shows: the streamed reply, the model's reasoning, each command with its output, the context meter, and the
@@ -135,7 +143,9 @@ editor ──ACP (stdio)──▶ freehand-acp ──▶ freehand -p - --json [-
 
 ## Status
 
-Alpha (0.1.0), written against Freehand 0.1.1 (JSON event schema 1) and ACP protocol v1.
+Alpha (0.1.0), written against Freehand 0.1.1 (JSON event schema 1) and ACP protocol v1. Checked with Freehand
+0.1.4 against a scripted model service: new session, a command, cancelling it, resuming, listing, loading, usage, and
+the model and effort settings.
 
 - **Unit and integration tests** run offline against a fake `freehand` (`tests/fake_freehand.py`), including a full
   ACP connection over stdio.

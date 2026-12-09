@@ -412,7 +412,8 @@ class FreehandAgent:
                 type="select", id="effort", name="Reasoning effort", category="thought_level",
                 current_value=record.effort or DEFAULT,
                 options=[SessionConfigSelectOption(value=DEFAULT, name=f"Default ({default_effort})"),
-                         *[SessionConfigSelectOption(value=e, name=e) for e in freehand.EFFORTS]]),
+                         *[SessionConfigSelectOption(value=e, name=freehand.EFFORT_NAMES.get(e, e))
+                           for e in freehand.EFFORTS]]),
         ]
 
     def _load_models(self) -> None:

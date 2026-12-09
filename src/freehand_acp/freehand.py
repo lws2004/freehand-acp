@@ -19,7 +19,10 @@ from freehand_acp import events
 from freehand_acp.events import AgentMessageChunk, AgentThoughtChunk, text
 
 _SESSION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
-EFFORTS = ("low", "medium", "high", "xhigh", "max")
+# Every level `--effort` takes (Freehand 0.1.4 added "none": thinking off). Which of them a model takes is decided by
+# Freehand per model and service; it refuses a new session's run with one the model does not take, and says which.
+EFFORTS = ("none", "low", "medium", "high", "xhigh", "max")
+EFFORT_NAMES = {"none": "none (thinking off)"}
 
 
 def command() -> list[str]:

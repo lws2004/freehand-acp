@@ -9,7 +9,9 @@ First version.
   a terminal view for clients that render the `_meta.terminal_*` extension (Zed) and its exit status; context and cost as `usage_update`; the model's own context edits as
   `compaction_update` (or a short thread entry for clients without it).
 - Cancellation through SIGINT, so Freehand closes the turn as if the person had interrupted it.
-- Model and reasoning-effort pickers (`session/set_config_option`), filled from `freehand models`.
+- Model and reasoning-effort pickers (`session/set_config_option`), filled from `freehand models`; the efforts
+  include `none` (thinking off), which Freehand 0.1.4 added. Freehand refuses a new session's run with an effort the
+  model does not take, and the prompt fails with its explanation.
 - `session/list`, `session/load` (history replayed from Freehand's journal), `session/resume`, `session/close`,
   including sessions started in Freehand itself in the same folder.
 - Windows paths from an editor on Windows translated for Freehand running in WSL.

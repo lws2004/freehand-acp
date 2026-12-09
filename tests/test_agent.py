@@ -95,15 +95,18 @@ def test_model_and_effort_options(env, conn) -> None:
         s = await agent.new_session(cwd=str(env["work"]))
         ids = [o.id for o in s.config_options]
         resp = await agent.set_config_option(config_id="model", session_id=s.session_id, value="fake-model-b")
+        none = await agent.set_config_option(config_id="effort", session_id=s.session_id, value="none")
         await agent.set_config_option(config_id="effort", session_id=s.session_id, value="low")
         with pytest.raises(RequestError):
             await agent.set_config_option(config_id="effort", session_id=s.session_id, value="extreme")
         await agent.prompt(session_id=s.session_id, prompt=text("hi"))
         await asyncio.sleep(0.5)                       # the background `freehand models`
-        return ids, resp
+        return ids, resp, none
 
-    ids, resp = run(go())
+    ids, resp, none = run(go())
     assert ids == ["model", "effort"]
+    effort = next(o for o in none.config_options if o.id == "effort")
+    assert effort.current_value == "none" and "none" in [x.value for x in effort.options]
     assert next(o for o in resp.config_options if o.id == "model").current_value == "fake-model-b"
     argv = prompts(env)[0]["argv"]
     assert argv[argv.index("--model") + 1] == "fake-model-b" and argv[argv.index("--effort") + 1] == "low"
