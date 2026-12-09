@@ -1,0 +1,43 @@
+name: Real Freehand
+
+# The adapter end to end against a real Freehand and a scripted model service (tests/upstream/smoke.py): what ci.yml's
+# fake `freehand` cannot catch, such as a change in Freehand's events or files. Pushes and pull requests run it
+# against the release on PyPI, which is what people install. The daily and manual runs add Freehand's `main`, which
+# can break on any day without the adapter being at fault, so it never holds up a pull request.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "41 3 * * *"
+  workflow_dispatch:
+
+jobs:
+  smoke:
+    name: Freehand ${{ matrix.freehand }}
+    strategy:
+      fail-fast: false
+      matrix:
+        freehand: ${{ fromJSON((github.event_name == 'push' || github.event_name == 'pull_request') && '["release"]' || '["release", "main"]') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.13"
+      - run: uv sync
+      - name: Install Freehand (${{ matrix.freehand }})
+        env:
+          FREEHAND: ${{ matrix.freehand }}
+        run: |
+          spec="freehand-ai"
+          if [ "$FREEHAND" = main ]; then spec="freehand-ai @ git+https://github.com/microsoft/FreeHand@main"; fi
+          uv venv "$RUNNER_TEMP/freehand"
+          VIRTUAL_ENV="$RUNNER_TEMP/freehand" uv pip install "$spec"
+          "$RUNNER_TEMP/freehand/bin/freehand" --version
+      - name: Smoke test
+        env:
+          FREEHAND_ACP_FREEHAND: ${{ runner.temp }}/freehand/bin/freehand
+        run: uv run python tests/upstream/smoke.py

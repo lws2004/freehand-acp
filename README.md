@@ -152,6 +152,10 @@ the model and effort settings.
 
 - **Unit and integration tests** run offline against a fake `freehand` (`tests/fake_freehand.py`), including a full
   ACP connection over stdio.
+- **A smoke test against the real Freehand** (`tests/upstream/smoke.py`), offline with a scripted model service: two
+  adapter processes as two editor windows, a command with its output and exit status, a failing command, cancelling,
+  going on after it, the model and effort reaching the service, listing, loading, and a prompt while the other window
+  runs the session. CI runs it against the release on PyPI on every push, and daily against Freehand's `main` too.
 - **[acp-tck](https://github.com/agentclientprotocol/acp-tck) v0.5.0** (protocol v1): conformant, with every
   mandatory and capability requirement that applies passing. The one advisory requirement not met is
   ACP-SESSION-004 (connect to MCP servers sent by the client), by design; see Limitations. CI runs it on every push.
@@ -170,8 +174,15 @@ uv run pyflakes src tests scripts
 uv run pytest -q
 ```
 
-The tests run offline against `tests/fake_freehand.py`, a stand-in that prints scripted events. To try the adapter
-against the real Freehand and model (this costs what the runs cost):
+The tests run offline against `tests/fake_freehand.py`, a stand-in that prints scripted events. The smoke test runs
+the real Freehand against a scripted model service, in a temporary `FREEHAND_HOME`, so it is free and leaves your
+own Freehand settings alone:
+
+```bash
+FREEHAND_ACP_FREEHAND="$(command -v freehand)" uv run python tests/upstream/smoke.py
+```
+
+To try the adapter against the real Freehand and model (this costs what the runs cost):
 
 ```bash
 uv run python scripts/try_client.py ~/some/folder "Create hello.py and run it" "cancel:20:Run sleep 120" load
