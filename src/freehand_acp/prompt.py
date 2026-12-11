@@ -42,12 +42,13 @@ def _save(attach_dir: Path, data: bytes, suffix: str) -> Path:
     return path
 
 
-def build_prompt(blocks: list[Any], attach_dir: Path) -> tuple[str, list[dict[str, str]]]:
+def build_prompt(blocks: list[Any], attach_dir: Path, *, include_image_paths: bool = True
+                 ) -> tuple[str, list[dict[str, str]]]:
     """The message for Freehand and daemon-ready image payloads.
 
-    Text and mentions keep their order; files and images follow the text. Headless
-    runs still get image paths in the prompt; daemon runs pass the same images as
-    native Web API attachments.
+    Text and mentions keep their order; files follow the text. Headless runs get
+    image paths in the prompt; daemon runs pass images as native attachments and
+    leave the prompt text free of path placeholders.
     """
     inline: list[tuple[bool, str]] = []
     attached: list[str] = []
@@ -79,7 +80,8 @@ def build_prompt(blocks: list[Any], attach_dir: Path) -> tuple[str, list[dict[st
             try:
                 raw = base64.b64decode(data, validate=True)
                 saved = _save(attach_dir, raw, _EXT.get(mime.lower(), ".png"))
-                attached.append(f"[Image attached by the person: {saved}]")
+                if include_image_paths:
+                    attached.append(f"[Image attached by the person: {saved}]")
                 images.append({"name": saved.name, "data": data})
             except (binascii.Error, ValueError, OSError):
                 attached.append("[An image the person attached could not be read]")

@@ -177,8 +177,8 @@ class FreehandAgent:
         if run is None or not getattr(run, "running", True):
             return {"outcome": "promptRequired", "reason": "no active turn"}
         blocks = _prompt_blocks(payload.get("prompt"))
-        message, _ = build_prompt(blocks, home() / "attachments" / state.record.id)
-        if not message:
+        message, images = self._prompt_payload(blocks, state.record.id)
+        if not message and not images:
             return {"outcome": "promptRequired", "reason": "empty message"}
         # Both modes queue the follow-up so the active tool call keeps its result.
         # `interrupt: true` additionally stops the current turn first (Stop+Send Now).
@@ -318,7 +318,7 @@ class FreehandAgent:
             waiter = asyncio.get_running_loop().create_future()
             state.prompt_queue.append((prompt, waiter, False))
             return await waiter
-        message, images = build_prompt(prompt, home() / "attachments" / record.id)
+        message, images = self._prompt_payload(prompt, record.id)
         if not message and not images:
             return PromptResponse(stop_reason="end_turn")
         owner = state.run is None
@@ -340,12 +340,12 @@ class FreehandAgent:
             blocks, waiter, _keep = state.prompt_queue.pop(0)
             if waiter.done():                       # cancel already answered it
                 continue
-            message, _ = build_prompt(blocks, home() / "attachments" / state.record.id)
-            if not message:
+            message, images = self._prompt_payload(blocks, state.record.id)
+            if not message and not images:
                 waiter.set_result(PromptResponse(stop_reason="end_turn"))
                 continue
             try:
-                response = await self._run_turn(state.record, message, [])
+                response = await self._run_turn(state.record, message, images)
             except BaseException as exc:
                 self._answer(waiter, exc)
                 if not isinstance(exc, Exception):
@@ -359,6 +359,11 @@ class FreehandAgent:
         queued, state.prompt_queue = state.prompt_queue, []
         for _blocks, waiter, _keep in queued:
             self._answer(waiter, exc)
+
+    def _prompt_payload(self, blocks: list[Any], session_id: str) -> tuple[str, list[dict[str, str]]]:
+        """Build a prompt with paths only for headless runs; daemon sends native image attachments."""
+        return build_prompt(blocks, home() / "attachments" / session_id,
+                            include_image_paths=not daemon.daemon_mode())
 
     @staticmethod
     def _answer(waiter: asyncio.Future[Any], exc: BaseException) -> None:
@@ -443,9 +448,9 @@ class FreehandAgent:
                 record.freehand_id = await asyncio.to_thread(client.create_session, record.cwd)
                 self.store.save(record)
             await asyncio.to_thread(client.configure, record.freehand_id, record.model, record.effort)
-            # Freehand's Web API attaches images to this one message. Do not
-            # resend them with later resumed/steered turns.
-            run = self._daemon_run(client, record, message, [] if resumed else images)
+            # Freehand's Web API attaches images to each message it receives.
+            # Replay after a crash is handled by _daemon_run via pending_message.
+            run = self._daemon_run(client, record, message, images)
         else:
             resumed = bool(record.freehand_id and freehand.session_dir(record.freehand_id))
             if not resumed:

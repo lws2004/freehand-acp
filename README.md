@@ -115,8 +115,8 @@ show the equivalent fields.
 
 By default the adapter bridges ACP to `freehand web --background` instead of starting `freehand -p --json` for every
 prompt. The background server keeps Freehand's Controller alive and streams its events over local SSE; the adapter
-translates those events into the same ACP updates. Images are sent through the Web API as native attachments on the
-first message of a session; later resumed or steered turns do not resend them.
+translates those events into the same ACP updates. Images are sent through the Web API as native attachments on each
+message; replay after an adapter restart does not resend the pending message.
 
 `FREEHAND_ACP_MODE=headless` opts back into the original one-process-per-prompt transport. `daemon`, `web`, and
 `background` explicitly select daemon mode. Daemon sessions are archived in Freehand's Web/UI list as soon as they

@@ -60,6 +60,15 @@ def test_prompt_image_is_saved(tmp_path: Path) -> None:
     assert images == [{"name": "attachment-1.png", "data": data}]
 
 
+def test_prompt_daemon_image_has_no_path_in_text(tmp_path: Path) -> None:
+    data = base64.b64encode(b"\x89PNG fake").decode()
+    out, images = build_prompt([{"type": "text", "text": "What is this?"},
+                                {"type": "image", "data": data, "mime_type": "image/png"}], tmp_path / "att",
+                               include_image_paths=False)
+    assert out == "What is this?"
+    assert images == [{"name": "attachment-1.png", "data": data}]
+
+
 def test_prompt_bad_image(tmp_path: Path) -> None:
     out, images = build_prompt([{"type": "image", "data": "%%%", "mime_type": "image/png"}], tmp_path)
     assert "could not be read" in out and images == []

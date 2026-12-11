@@ -339,6 +339,72 @@ def test_daemon_event_persists_once_per_event(env) -> None:
     assert saved.last_event_id == 8 and saved.pending_message is None
 
 
+def test_daemon_resumed_turn_sends_images(env, monkeypatch) -> None:
+    """A second prompt with an image must reach /message as a native attachment."""
+    monkeypatch.setenv("FREEHAND_ACP_MODE", "daemon")
+    sent: list[tuple[str, list[dict[str, str]]]] = []
+
+    class FakeRun:
+        def __init__(self, client, sid, message, images, **kwargs):
+            sent.append((message, images))
+
+        async def start(self):
+            return None
+
+        async def stream(self):
+            if False:
+                yield {}
+
+        def stderr_text(self, n):
+            return ""
+
+    monkeypatch.setattr(agent_module.daemon, "daemon_mode", lambda: True)
+    monkeypatch.setattr(agent_module.daemon, "DaemonClient", lambda cwd: SimpleNamespace(configure=lambda *a: None))
+    monkeypatch.setattr(agent_module.daemon, "DaemonRun", FakeRun)
+    agent = FreehandAgent(Store(env["acp_home"]))
+    record = SessionRecord(id="acp-image", cwd=str(env["work"]), client_cwd=str(env["work"]),
+                           freehand_id="fh-image")
+    agent.store.save(record)
+    blocks = [{"type": "image", "data": "aGVsbG8=", "mimeType": "image/png"}]
+    payload = agent._prompt_payload(blocks, record.id)
+    expected_image = [{"name": "attachment-1.png", "data": "aGVsbG8="}]
+    assert payload == ("", expected_image)         # no path placeholder in daemon text
+    run(agent._start_run(record, payload[0], payload[1]))
+
+    assert sent == [("", expected_image)]
+
+
+def test_daemon_headless_prompt_keeps_image_path(env, monkeypatch) -> None:
+    monkeypatch.setattr(agent_module.daemon, "daemon_mode", lambda: False)
+    agent = FreehandAgent(Store(env["acp_home"]))
+    payload = agent._prompt_payload([{"type": "image", "data": "aGVsbG8=", "mimeType": "image/png"}], "acp-headless")
+    assert "Image attached by the person:" in payload[0]
+    assert payload[1][0]["data"] == "aGVsbG8="
+
+
+def test_queued_prompt_keeps_images(env, conn, monkeypatch) -> None:
+    monkeypatch.setattr(agent_module.daemon, "daemon_mode", lambda: False)
+    agent = make(env, conn)
+    payload = agent._prompt_payload([{"type": "image", "data": "aGVsbG8=", "mimeType": "image/png"}], "acp-queue")
+    assert payload[1] == [{"name": "attachment-1.png", "data": "aGVsbG8="}]
+
+
+def test_steering_accepts_image_only_prompt(env, conn, monkeypatch) -> None:
+    monkeypatch.setattr(agent_module.daemon, "daemon_mode", lambda: True)
+    agent = make(env, conn)
+    record = SessionRecord(id="acp-steer", cwd=str(env["work"]), client_cwd=str(env["work"]))
+    agent.store.save(record)
+    state = agent._state("acp-steer")
+    state.run = SimpleNamespace(running=True, cancel=lambda: asyncio.sleep(0))
+
+    resp = run(agent.ext_method("session/steering", {"sessionId": "acp-steer",
+                                                     "prompt": [{"type": "image", "data": "aGVsbG8=",
+                                                                 "mimeType": "image/png"}]}))
+
+    assert resp == {"outcome": "queued"}
+    assert len(state.prompt_queue) == 1
+
+
 def test_cancel_interrupts_the_run(env, conn) -> None:
     agent = make(env, conn)
 
